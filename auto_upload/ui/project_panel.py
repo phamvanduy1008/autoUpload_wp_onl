@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QComboBox,
     QDialog,QLabel,QDialogButtonBox)
 
 from auto_upload.ui.import_pane import action,label
-from auto_upload.ui.theme import StatusBadge
+from auto_upload.ui.theme import StatusBadge,set_status
 from auto_upload.photo_store import status,retryable
 
 
@@ -122,7 +122,7 @@ class FolderFiles(QWidget):
         self.query.textChanged.connect(self.filter)
         bar.addWidget(self.query,1)
         self.mode=QComboBox()
-        self.mode.addItems(["Tất cả ảnh","Chưa tìm","Đã có nguồn","Chờ xác nhận","Chưa viết","Đã viết","Thiếu ảnh","Lỗi"])
+        self.mode.addItems(["Tất cả ảnh","Chưa tìm","Đã có nguồn","Chờ xác nhận","Chưa viết","Đã viết","Đã đăng","Thiếu ảnh","Lỗi"])
         self.mode.currentIndexChanged.connect(self.filter)
         bar.addWidget(self.mode)
         self.next=action("Tiếp tục xử lý",self.resume,"primary")
@@ -132,7 +132,7 @@ class FolderFiles(QWidget):
         t.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         for i,width in enumerate([154,155,150,74],1):t.setColumnWidth(i,width)
         t.verticalHeader().hide()
-        t.verticalHeader().setDefaultSectionSize(41)
+        t.verticalHeader().setDefaultSectionSize(46)
         t.setShowGrid(False)
         t.setAlternatingRowColors(True)
         t.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -158,6 +158,7 @@ class FolderFiles(QWidget):
                     "Đã có nguồn":bool(e.get("report",{}).get("sources")) or e["research"]=="Đã có nguồn",
                     "Chờ xác nhận":status(e)=="Cần xác nhận",
                     "Chưa viết":not e["written"],"Đã viết":e["written"],
+                    "Đã đăng":bool(e.get("record") and e.get("web")=="publish"),
                     "Thiếu ảnh":e["missing"],"Lỗi":bool(status(e)=="Lỗi xử lý" or e.get("write_error"))}[mode]:continue
             self.names.append(name)
         self.table.setRowCount(len(self.names))
@@ -172,6 +173,7 @@ class FolderFiles(QWidget):
                 if text=="Đã có nguồn":cell.setData(Qt.UserRole,"green")
                 if text=="Thiếu ảnh":cell.setData(Qt.UserRole,"red")
                 cell.setToolTip(e.get("error") or e.get("write_error") or "Nhấp đúp để mở · "+name)
+                if j==3 and e.get("record"):set_status(cell,state or "Chưa viết",e.get("web"),e.get("write_error",""))
                 self.table.setItem(i,j,cell)
         self.next.setEnabled(bool(self.names))
 
@@ -305,6 +307,7 @@ class ProjectActions:
                 self.picker.show_projects()
                 return False
             photo.reset()
+        self.remember_filters()
         self.index,self.project,self.project_data=index,entry,data
         self.store.project_id=identity(index)
         self.show_project_title()
@@ -335,6 +338,7 @@ class ProjectActions:
         else:
             self.pdf.clear_project()
             self.imports.select(1)
+        self.restore_filters()
         self.reload(products=products)
         self.gen_log.history(self.store.project_events((r["sku"] for r in self.items),limit=50,writing=True))
         self.review.refresh(reset=True)

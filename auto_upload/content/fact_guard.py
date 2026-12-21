@@ -120,6 +120,8 @@ class Evidence:
         if "cốc 200 ml" in value:extra.discard((Decimal(200),"ml"))
         for n,u in sorted(extra):
             problems.append(f"Số đo thiếu nguồn ({n} {u})")
+        if not self.countries and self.origins(value):
+            problems.append("Nơi sản xuất chưa có nguồn")
         if self.countries and self.origins(value)-self.countries:
             problems.append("Nhầm nơi sản xuất với thương hiệu")
         if self.lids and set(LID.findall(value))-self.lids:

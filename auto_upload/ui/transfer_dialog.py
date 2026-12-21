@@ -27,6 +27,11 @@ class TransferJob(QThread):
                 if self.name is None:
                     self.result = export_zip(projects,self.source,store,self.path,**self.options)
                 else:
+                    from auto_upload.safety import checkpoint,space
+                    from zipfile import ZipFile
+                    with ZipFile(self.path) as z:
+                        space(self.output,sum(i.file_size for i in z.infolist()))
+                    checkpoint(self.home)
                     self.result = import_zip(projects,store,self.path,self.name,**self.options)
                     self.entries = projects.entries
             finally:
@@ -78,6 +83,8 @@ def transfer(manager, importing):
         box.addWidget(tip)
         if info["wholesale"] or info["pdf"]:
             box.addWidget(label("Gói có dữ liệu nội bộ. Kiểm tra trước khi chia sẻ tiếp."))
+        reviews=check(f'Nhập ghi chú Gemini và lịch sử biên tập ({info["reviews"]} sản phẩm) · chỉ chọn khi tin nguồn')
+        reviews.setVisible(bool(info["reviews"]))
         approved=check(f'Giữ trạng thái duyệt ({info["approved"]} bài)',bool(info["approved"]))
         approved.setEnabled(bool(info["approved"]))
         box.addWidget(label("Chỉ giữ dấu duyệt nếu bạn tin tưởng người gửi. Dấu duyệt áp dụng cho kênh đang chọn."))
@@ -90,6 +97,7 @@ def transfer(manager, importing):
         box.addWidget(label(manager.project["name"],"heading"))
         box.addWidget(label("Luôn gồm dữ liệu sản phẩm, giá bán lẻ và ảnh sản phẩm. Không kèm .env, khóa API hoặc cơ sở dữ liệu."))
         articles=check("Bài viết AI và SEO",True)
+        reviews=check("Kèm ghi chú nội bộ, lỗi và phiên bản cũ nếu xuất bài viết")
         approved=check("Trạng thái duyệt",True)
         articles.toggled.connect(approved.setEnabled)
         history=check("Lịch sử đăng · ID, trạng thái và lịch gần nhất theo SKU")
@@ -120,7 +128,7 @@ def transfer(manager, importing):
         name.textChanged.connect(validate_name)
         validate_name(name.text())
     if not dlg.exec():return
-    options=dict(approvals=approved.isChecked() and approved.isEnabled(),history=history.isChecked())
+    options=dict(reviews=reviews.isChecked(),approvals=approved.isChecked() and approved.isEnabled(),history=history.isChecked())
     if importing:
         options["checksum"]=info["checksum"]
     else:
@@ -162,3 +170,66 @@ def transfer(manager, importing):
     else:
         stats,location=job.result,path
     QMessageBox.information(manager,title,counts(stats)+"\n"+str(location))
+
+
+class VerifyJob(QThread):
+    def run(self):
+        from auto_upload.safety import verify
+        try:
+            count,issues=verify(self.index)
+            self.result=f"{count} sản phẩm · {len(issues)} vấn đề"
+            self.details="\n".join(issues)
+        except Exception as exc:
+            self.result="Kiểm tra bị gián đoạn"
+            self.details=str(exc)
+
+
+def check_files(manager):
+    wait=Busy(manager)
+    wait.setWindowTitle("Kiểm tra dữ liệu")
+    layout=QVBoxLayout(wait)
+    layout.addWidget(label("Đang đọc ảnh và đối chiếu nội dung với dữ liệu gốc…"))
+    bar=QProgressBar()
+    bar.setRange(0,0)
+    layout.addWidget(bar)
+    job=VerifyJob(manager)
+    job.index=manager.index
+    job.finished.connect(wait.accept)
+    job.start()
+    wait.exec()
+    job.wait()
+    result=QMessageBox(manager)
+    result.setText(job.result)
+    if job.details:result.setDetailedText(job.details)
+    result.exec()
+    job.deleteLater()
+
+
+class BackupJob(QThread):
+    def run(self):
+        from auto_upload.safety import checkpoint,space
+        try:
+            if self.index:space(self.index.parent)
+            checkpoint(self.home,self.rows,self.photos)
+            self.error=""
+        except Exception as exc:
+            self.error=str(exc) or type(exc).__name__
+
+
+def protect_batch(manager,home,rows,photos):
+    wait=Busy(manager)
+    wait.setWindowTitle("Bảo vệ dữ liệu")
+    layout=QVBoxLayout(wait)
+    layout.addWidget(label("Đang sao lưu trước khi thay đổi dữ liệu…"))
+    job=BackupJob(manager)
+    job.index,job.home,job.rows,job.photos=manager.index,home,rows,photos
+    job.error="Chưa hoàn tất sao lưu"
+    job.finished.connect(wait.accept)
+    job.start()
+    wait.exec()
+    job.wait()
+    job.deleteLater()
+    if job.error:
+        QMessageBox.warning(manager,"Chưa thể sao lưu",job.error)
+        return False
+    return True

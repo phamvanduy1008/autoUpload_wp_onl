@@ -21,10 +21,10 @@ Nhiệm vụ của bạn là dựa trên dữ liệu sản phẩm được cung 
 # YÊU CẦU NỘI DUNG
 
 1. Viết bài bằng tiếng Việt.
-2. Thân bài bắt buộc 1.000–1.200 từ. Viết 5 mục, mỗi mục khoảng 220 từ. Nếu thiếu căn cứ thì báo cần thêm dữ liệu, không bịa hoặc lặp ý.
+2. Thân bài bắt buộc 1.000–1.200 từ. Viết 6 mục, mỗi mục khoảng 180 từ. Nếu thiếu căn cứ thì báo cần thêm dữ liệu, không bịa hoặc lặp ý.
 3. Không tính tiêu đề, bảng thông tin sản phẩm, từ khóa và chân bài viết vào số từ.
 4. Mỗi câu không quá 20 từ.
-5. Chia nội dung chính thành 3–6 mục lớn.
+5. Chia nội dung chính thành 6 mục lớn.
 6. Tiêu đề mỗi mục lớn sử dụng thẻ H3.
 7. Nếu có mục con bên trong H3, sử dụng thẻ H4.
 8. Mỗi mục có nhiều đoạn văn ngắn, dễ đọc.
@@ -84,7 +84,7 @@ Sau phần thông tin sản phẩm, đặt placeholder:
 
 Tiếp theo, viết một đoạn giới thiệu ngắn về sản phẩm.
 
-## C. Nội dung chính gồm 3–6 mục H3. Chọn từ các gợi ý sau, luôn đặt ảnh thứ hai cuối mục 2 và ảnh thứ ba ở mục cuối
+## C. Nội dung chính gồm 6 mục H3. Chọn từ các gợi ý sau, luôn đặt ảnh thứ hai cuối mục 2 và ảnh thứ ba ở mục cuối
 
 ### Mục 1 — Tổng quan sản phẩm
 
@@ -130,11 +130,11 @@ Không bắt buộc giữ nguyên tên các mục trên. Hãy tạo tiêu đề 
 
 Áp dụng cho trang sản phẩm WooCommerce của 89 Khâm Thiên.
 
-- Chọn cụm chính ngắn, khoảng 2–4 từ có nghĩa, nhận diện đúng loại sản phẩm và đặc điểm phân biệt. Ưu tiên tên thương hiệu hoặc biến thể nếu được xác nhận.
+- Chọn cụm chính dài ít nhất 4 từ, ưu tiên 4–7 từ có nghĩa, nhận diện đúng loại sản phẩm và đặc điểm phân biệt. Ưu tiên tên thương hiệu hoặc biến thể nếu được xác nhận.
 - Mở đầu tiêu đề SEO bằng nguyên cụm chính. Đưa cụm này vào tên sản phẩm, đoạn giới thiệu ngay sau ảnh đầu và mô tả ngắn.
 - Viết mô tả ngắn 20–49 từ, chia câu dễ đọc. Viết meta 140–155 ký tự, nêu đặc điểm thực tế giúp người đọc chọn đúng biến thể.
 - Slug chứa cụm chính không dấu, rút gọn các từ dư thừa.
-- Phân bố cụm chính tự nhiên ở đầu, giữa và cuối bài. Ưu tiên 2–4 trong sáu tiêu đề chính khi phù hợp. Dùng biến thể từ ngữ ở những phần còn lại. Không lặp đủ số lần theo khuôn.
+- Phân bố cụm chính tự nhiên ở đầu, giữa và cuối bài. Dùng nguyên cụm trong 5/6 tiêu đề nội dung, không tính mục thông tin và liên hệ. Dùng biến thể từ ngữ ở những phần còn lại. Không lặp đủ số lần theo khuôn.
 - ALT mô tả đúng hình sản phẩm và dùng cụm chính một lần nếu phù hợp. Không đoán thông tin không nhìn thấy.
 - Giữ các đoạn ngắn, đổi cách mở đầu câu, dùng từ nối tự nhiên và chia mục dài bằng H4 khi cần.
 

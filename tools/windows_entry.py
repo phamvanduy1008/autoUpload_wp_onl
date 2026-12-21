@@ -19,6 +19,12 @@ if __name__ == "__main__":
         app = QApplication([])
         apply_theme(app,"light")
         assert app.property("lexendLoaded") and PROMPT_FILE.is_file() and pdf.VersionBind
+        from auto_upload.ui.schedule_dialog import SchedulePanel
+        from auto_upload.ui.quality import metrics
+        from auto_upload.safety import space
+        panel=SchedulePanel()
+        assert panel.immediate.isChecked() and not panel.publish.isEnabled()
+        assert not metrics([])
         print("Catalogue Studio ready")
         sys.exit(0)
     else:

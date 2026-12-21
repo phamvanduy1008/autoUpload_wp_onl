@@ -29,9 +29,14 @@ def length_range(product):
     return MIN_WORDS, MAX_WORDS
 
 
+def normalize_sections(html):
+    html=re.split(r"<h[23]\b[^>]*>\s*(?:<[^>]+>\s*)*THÔNG TIN LIÊN HỆ",html,flags=re.I)[0]
+    return re.sub(r"<(/?)h[23]\b[^>]*>",r"<\1h3>",html,flags=re.I)
+
+
 def main_words(html):
     """Count only article sections, excluding the lead, headings, specs, media and footer."""
-    html=re.split(r"<h3\b[^>]*>\s*(?:<[^>]+>\s*)*THÔNG TIN LIÊN HỆ",html,flags=re.I)[0]
+    html=normalize_sections(html)
     html=re.sub(r"<(table|figure|figcaption|script|style)\b[^>]*>.*?</\1\s*>"," ",html,flags=re.I|re.S)
     sections=re.split(r"<h3\b[^>]*>.*?</h3\s*>",html,flags=re.I|re.S)
     main=re.sub(r"<h[1-6]\b[^>]*>.*?</h[1-6]\s*>"," "," ".join(sections[2:]),flags=re.I|re.S)
@@ -47,18 +52,30 @@ def require_length(content):
     return words
 
 
-def editorial_issues(product, data):
+def editorial_issues(product, data, *, path=None):
     """Only count checks we can run locally; never manufacture a missing GTIN."""
     report = audit(product, data["content"])
     issues = [label for label,passed in report["checks"].items()
               if passed is False and not label.startswith("GTIN")]
+    from auto_upload.content.gemini_content import slugify
+    tags=data["content"].get("keywords",[])
+    if len({slugify(tag) for tag in tags}-{""})!=10:
+        issues.append("Cần 10 thẻ sản phẩm có đường dẫn khác nhau")
     issues.extend(field for field in data.get("fact_check",{}) if field!="source")
+    if data.get("editorial_standard"):
+        from auto_upload.content.editorial_standard import layout_issues, source_issues
+        issues.extend(layout_issues(data["content"]))
+        if path is not None and path.with_name(path.stem+"_notes.json").exists():
+            from auto_upload.product_review import context
+            product,_=context(path,product)
+        issues.extend(source_issues(product,data["content"]))
     return issues
 
 
 def audit(product, data):
+    from auto_upload.content.seo_v8 import phrase_words,heading_target
     from auto_upload.content.gemini_content import slugify
-    html = data["content_html"]
+    html = normalize_sections(data["content_html"])
     headings = re.findall(r"<h3>(.*?)</h3>",html,re.S)
     sections = re.split(r"<h3>.*?</h3>",html,flags=re.S)[2:]
     intro = html.partition("{{IMAGE_1}}")[2].partition("<h3>")[0]
@@ -73,6 +90,8 @@ def audit(product, data):
     terms = set(slugify(key).split("-"))-{""}
     count = len(pattern.findall(plain(html))) if key else 0
     distribution = sum(contains(section) for section in sections)
+    heading_count=len(headings[1:])
+    target=heading_target(heading_count)
     h_count = sum(contains(h) for h in headings[1:])
     words = main_words(html)
     has_image = bool(product.get("Ảnh"))
@@ -85,7 +104,7 @@ def audit(product, data):
         "Mật độ từ khóa theo Yoast": None,
         "Phân bố từ khóa trong phần chính": distribution>=3,
         "Từ khóa đầu tiêu đề SEO": bool(key and seo.startswith(key) and contains(seo)),
-        "Độ dài cụm từ khóa": 1<=len(key.split())<=4,
+        "Độ dài cụm từ khóa": phrase_words(key)>=4,
         "Từ khóa trong mô tả meta": contains(meta),
         "Độ dài mô tả meta": 140<=len(meta)<=155,
         "Từ khóa đã dùng trên website": None,
@@ -93,12 +112,13 @@ def audit(product, data):
         "GTIN có nguồn và đúng số kiểm tra": bool(gtin(product)),
         "SKU": bool(product.get("Mã sản phẩm")),
         "Từ khóa trong slug": len(slug & terms)>len(terms)/2,
-        "Từ khóa trong tiêu đề phụ": 2<=h_count<=4,
+        "Từ khóa trong tiêu đề phụ": 3<=heading_count<=6 and h_count==target,
         "Độ dài nội dung chính": low<=words<=high,
         "Tên sản phẩm chứa từ khóa": contains(data["title"]),
         "Chiều rộng tiêu đề SEO theo Yoast": None,
     }
     return {"word_range":[low,high],"checks":tests,"main_words":words,"keyword_count":count,
+            "heading_count":heading_count,"heading_target":target,
             "sections_with_keyword":distribution,"headings_with_keyword":h_count,
             "seo_title_chars":len(data["seo_title"]),"meta_chars":len(meta),
             "short_words":len(short.split()),"review":data["review_reason"]}

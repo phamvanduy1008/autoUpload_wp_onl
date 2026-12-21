@@ -42,7 +42,10 @@ class BatchRate(Rate):
 
     def request(self,client,model,parts,config,stage,stream):
         seconds=min({"template":15,"patch":20,"supplement":20,"verify":20}.get(stage,45),self.remaining())
+        from auto_upload.ai_routes import Writer
         async def collect():
+            if isinstance(client,Writer):
+                return await client.collect(model,parts,config,stream)
             kwargs=dict(model=model,contents=parts,config=config)
             if not stream:
                 return [await client.aio.models.generate_content(**kwargs)]
@@ -53,7 +56,8 @@ class BatchRate(Rate):
 
     def close(self,client):
         try:
-            if client:self.loop.run_until_complete(client.aio.aclose())
+            from auto_upload.ai_routes import Writer
+            if client:self.loop.run_until_complete(client.aclose() if isinstance(client,Writer) else client.aio.aclose())
             self.loop.run_until_complete(self.loop.shutdown_asyncgens())
         finally:
             self.loop.close()

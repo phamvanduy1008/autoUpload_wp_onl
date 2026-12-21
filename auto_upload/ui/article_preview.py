@@ -10,7 +10,7 @@ from auto_upload.content.product_assets import photo_path
 from auto_upload.content.contact_footer import append_contact_footer
 
 
-def render_preview(path,ai=None,price_override=None,qt=False):
+def render_preview(path,ai=None,price_override=None,qt=False,store=None):
     product = json.loads(path.read_text("utf8"))
     if ai is None:
         ai = json.loads(path.with_name(path.stem+"_ai.json").read_text("utf8"))
@@ -33,8 +33,13 @@ def render_preview(path,ai=None,price_override=None,qt=False):
     else:
         info["checks"]["Ảnh sản phẩm và ba vị trí ảnh"] = False
     body = replace_summary(data["content_html"],public_data(product),"<p>"+IMAGE_MARKERS[0]+"</p>",styled=True)
+    from auto_upload.content.seo_v8 import titled_body
+    body=titled_body(data["title"],body)
     for marker in IMAGE_MARKERS:
         body = body.replace("<p>"+marker+"</p>",figure).replace(marker,figure)
+    if store is not None:
+        from auto_upload.content.enrichment import related,related_html
+        body+=related_html(related(product,store.site,store.product_links()))
     price = (f"{price_override:,}".replace(",",".")+" đ" if price_override is not None
              else product.get("Giá bán lẻ đề xuất") or "Chưa có giá")
     article = f"""<small>CATALOGUE STUDIO &nbsp; / &nbsp; XEM TRƯỚC</small>
@@ -51,8 +56,17 @@ def render_preview(path,ai=None,price_override=None,qt=False):
     lines = "".join(f'<p style="color:{colors[v][0]}"><b>{colors[v][1]}</b> &nbsp;{escape(label)}</p>'
                     for label,v in checks.items())
     note = escape(data["review_reason"]) if data["requires_review"] else ""
+    if ai.get("editorial_blocks"):
+        note="Bản xem trước · "+escape(", ".join(ai["editorial_blocks"]))+"<br>"+note
     attempts = ai.get("attempts")
     count = len(attempts) if isinstance(attempts,list) else attempts if isinstance(attempts,int) else 1
+    from auto_upload.content.gemini_content import slugify
+    from auto_upload.content.seo_v8 import phrase_words
+    tags=len({slugify(tag) for tag in data["keywords"]}-{""})
+    from auto_upload.content.enrichment import vocabulary
+    terms=vocabulary(product,data)
+    from auto_upload.content.enrichment import schema_inputs
+    schema,size,code=schema_inputs(product,data,photo,price_override)
     panel = f"""<small>{escape(ai['model'])} · {count or 1} lượt</small>
     <h2>Kiểm tra SEO trên máy</h2>
     <p><b style="color:#087553">{good} đạt</b> &nbsp; <b style="color:#b42d39">{bad} cần sửa</b>
@@ -64,6 +78,23 @@ def render_preview(path,ai=None,price_override=None,qt=False):
     <h3 style="color:#2056a6">{escape(data['seo_title'])}</h3>
     <p>{escape(data['meta_description'])}</p>
     <small>Tiêu đề {info['seo_title_chars']} ký tự · Meta {info['meta_chars']} ký tự</small>
+    <hr><h3>Chuẩn hóa SEO</h3>
+    <p>Cụm chính · {phrase_words(data['focus_keyword'])} từ<br>
+    Tiêu đề phụ chứa cụm chính · {info['headings_with_keyword']}/{info['heading_count']}
+    (mục tiêu {info['heading_target']})</p>
+    <p><b>Product tags · {tags}/10</b><br>{escape(data["keywords_csv"])}</p>
+    <small>Thẻ dự kiến trên máy. Kiểm tra lại trên WooCommerce sau khi lưu.</small>
+    <hr><h3>Gợi ý từ khóa</h3>
+    <p>Thương hiệu · {escape(terms["brand"] or "Chưa xác nhận")}</p>
+    <p>Cụm liên quan · {escape(", ".join(terms["related"]) or "Chưa đủ dữ kiện")}</p>
+    <p>Đồng nghĩa · {escape(", ".join(terms["synonyms"]) or "Chưa có")}</p>
+    <small>Gợi ý trên máy, chưa ghi vào Yoast Premium.</small>
+    <hr><h3>Product Schema · dữ liệu trên máy</h3>
+    <p>Tên · {escape(schema["name"])}<br>SKU · {escape(schema.get("sku","Thiếu"))}<br>
+    GTIN · {escape(code or "Chưa có mã hợp lệ")}<br>
+    Giá bán lẻ · {schema["offers"]["price"] if "offers" in schema else "Thiếu"} VND</p>
+    <p>Ảnh · {size or "Không đọc được ảnh"}<br>ALT · {escape(data["image_alt"])}</p>
+    <small>Cần kiểm tra URL ảnh và schema thực tế trên website.</small>
     <hr>{lines}"""
     return article,panel
 
@@ -79,8 +110,8 @@ small{color:#526777}hr{border:none;border-top:1px solid #dbe5e8;margin:22px 0}
 """
 
 
-def export(path,price_override=None):
-    article,panel = render_preview(path,price_override=price_override)
+def export(path,price_override=None,store=None,ai=None):
+    article,panel = render_preview(path,ai,price_override=price_override,store=store)
     target = path.with_name(path.stem+"_preview.html")
     target.write_text('<!doctype html><html lang="vi"><meta charset="utf-8">'
                       '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -89,9 +120,9 @@ def export(path,price_override=None):
     return target
 
 
-def show(parent,path):
+def show(parent,path,ai=None):
     from PySide6.QtWidgets import QDialog,QHBoxLayout,QTextBrowser
-    article,panel = render_preview(path,qt=True)
+    article,panel = render_preview(path,ai,qt=True)
     dialog = QDialog(parent)
     dialog.setWindowTitle("Xem trước bài viết và kiểm tra SEO")
     dialog.resize(1200,810)

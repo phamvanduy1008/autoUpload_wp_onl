@@ -81,7 +81,7 @@ def summary(data):
 
 
 def export_zip(projects, project, store, target, *, articles=True, approvals=True,
-               history=False, wholesale=False, pdf=False):
+               history=False, wholesale=False, pdf=False,reviews=False):
     if pdf and project["kind"]!="pdf":
         raise ValueError("Dự án ảnh không có PDF gốc.")
     if pdf and not wholesale:
@@ -154,9 +154,24 @@ def export_zip(projects, project, store, target, *, articles=True, approvals=Tru
                     local(root,sidecar(path))
                     a = article_for(path,p)
                     item["article"] = dict(content=a["content"], model=a.get("model") or "AI")
-                    if approvals and approved.get(str(path)) == digest(a["content"]):
+                    if a.get("editorial_blocks"):item["article"]["blocked"]=True
+                    if approvals and not a.get("editorial_blocks") and approved.get(str(path)) == digest(a["content"]):
                         require_length(a["content"])
                         item["approval"] = digest(a["content"])
+                if reviews:
+                    from auto_upload.product_review import journal,scopes,load,notes,versions
+                    for file in (journal(path),*scopes(path,p,root)[:2]):
+                        if file.exists():local(root,file)
+                    values=notes(path,p,root)
+                    events=load(path)["events"]
+                    copies=[]
+                    if articles:
+                        for file,version in versions(path,p):
+                            local(root,file)
+                            copies.append(dict(content=version["content"],model=version.get("model","AI"),
+                                               blocked=bool(version.get("editorial_blocks"))))
+                    if events or any(values) or copies:
+                        item["review"]=dict(notes=values,events=events,versions=copies)
                 data["rows"].append(item)
             if history:
                 data["site"] = valid_url(store.site)
@@ -206,9 +221,9 @@ def inspect_zip(path):
     with ZipFile(path) as z:
         d = manifest(z)
         return dict(summary(d),name=d["name"],site=d.get("site"),wholesale=d["wholesale"],
-                    pdf=bool(d.get("pdf")),checksum=digest(d))
+                    pdf=bool(d.get("pdf")),reviews=sum("review" in r for r in d["rows"]),checksum=digest(d))
 
-def restore(z,data,root):
+def restore(z,data,root,reviews=False):
     """Only write generated names into the private staging directory."""
     total = 0
     def unpack(key,path,pdf=False):
@@ -309,24 +324,49 @@ def restore(z,data,root):
         if "article" in item:
             a = item["article"]
             content = validate(json.dumps(a["content"]))
+            if a.get("blocked") and item.get("approval"):raise ValueError("Bản cần kiểm tra không thể có dấu duyệt.")
             if item.get("approval"):
                 if digest(a["content"])!=item["approval"] or digest(content)!=item["approval"]:
                     raise ValueError(f"Bài đã duyệt của {sku} bị thay đổi.")
                 require_length(content)
                 approvals[rel]=digest(content)
             write_record(sidecar(path),dict(content=content,source=digest(p),model=str(a["model"]),
+                         editorial_blocks=["Cần kiểm tra bản nhập"] if a.get("blocked") else [],
                          key="import-"+digest(content),seo_preflight=audit(p,content)))
             if entry:
                 entry["written"]=True
         elif item.get("approval"):
             raise ValueError("Thiếu bài đã duyệt.")
+        if reviews and "review" in item:
+            restore_review(path,p,root,item["review"])
     write_record(root/"metadata.json",rows)
     write_record(root/"progress.json",dict(version=2,managed=True,files=files))
     write_record(root/"project.json",dict(format="catalogue-v1",kind="pdf" if data["kind"]=="pdf" else "folder",imported=True))
     return approvals,skus
 
 
-def import_zip(projects,store,path,name,*,approvals=True,history=False,checksum=None):
+def restore_review(path,p,root,bundle):
+    from auto_upload.product_review import archive,save_notes,journal
+    values=bundle["notes"]
+    if not isinstance(values,list) or len(values)!=4:raise ValueError("Ghi chú sai định dạng.")
+    save_notes(path,p,values,root)
+    events=[]
+    for event in bundle["events"]:
+        clean={key:str(event.get(key) or "")[:200] for key in ("at","stage","version","model")}
+        for key in ("codes","issues","resolved"):
+            if not isinstance(event.get(key),list):raise ValueError("Nhật ký không hợp lệ.")
+            clean[key]=[str(v)[:500] for v in event[key]]
+        for key in ("words","tokens","score"):
+            clean[key]=event.get(key) if type(event.get(key)) is int else None
+        events.append(clean)
+    if events:write_record(journal(path),dict(sku=p.get("Mã sản phẩm"),events=events))
+    for version in bundle["versions"]:
+        content=validate(json.dumps(version["content"]))
+        archive(path,dict(content=content,model=str(version["model"]),source=digest(p),
+                          key="version-"+digest(content),editorial_blocks=["Kiểm tra bản nhập"] if version.get("blocked") else []))
+
+
+def import_zip(projects,store,path,name,*,approvals=True,history=False,checksum=None,reviews=False):
     dest = projects.destination(name)
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as work:
@@ -338,7 +378,7 @@ def import_zip(projects,store,path,name,*,approvals=True,history=False,checksum=
                 raise ValueError("ZIP đã thay đổi. Hãy chọn lại.")
             if history and valid_url(store.site)!=data.get("site"):
                 raise ValueError("Chỉ nhập lịch sử khi kênh hiện tại trùng website gốc.")
-            hashes,skus=restore(z,data,root)
+            hashes,skus=restore(z,data,root,reviews)
         index=dest/"metadata.json"
         key=identity(index)
         if key in projects.entries or dest.exists():

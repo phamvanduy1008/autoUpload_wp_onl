@@ -17,8 +17,8 @@ class ColumnDialog(QDialog):
         title=QLabel("Ghép cột · "+("Mẫu đã lưu" if self.path.exists() else "Mẫu mới"))
         title.setObjectName("heading")
         layout.addWidget(title)
-        note=QLabel("Chọn cột mã và tên sản phẩm. Với thông số riêng, chọn “Thông tin công khai cho Gemini”. "
-                    "Cột chưa rõ chỉ lưu trên máy. Khi viết bài lần đầu, Gemini tạo một prompt dùng chung cho mẫu này.")
+        note=QLabel("Chọn cột mã và tên sản phẩm. Với thông số riêng, chọn “Thông tin công khai cho AI”. "
+                    "Cột chưa rõ chỉ lưu trên máy. Khi viết bài lần đầu, AI tạo một prompt dùng chung cho mẫu này.")
         note.setWordWrap(True)
         layout.addWidget(note)
         table=QTableWidget(len(self.labels),3)
@@ -76,8 +76,8 @@ class PromptWorker(QThread):
         rate=BatchRate()
         client=None
         try:
-            opts=types.HttpOptions(timeout=45000,retry_options=types.HttpRetryOptions(attempts=1))
-            client=genai.Client(api_key=secret("gemini","GEMINI_API_KEY"),http_options=opts)
+            from auto_upload.ai_routes import Writer
+            client=Writer(self.model,self.fallback)
             ensure(self.product,client,rate,self.model,self.fallback)
         except Exception as exc:
             self.error=friendly(exc)
@@ -102,7 +102,7 @@ class PromptDialog(QDialog):
         labels.setWordWrap(True)
         layout.addWidget(labels)
         self.editor=QPlainTextEdit()
-        self.editor.setPlaceholderText("Gemini tự tạo khi viết dòng đầu tiên. Bạn cũng có thể tạo ngay hoặc tự nhập hướng dẫn.")
+        self.editor.setPlaceholderText("AI tự tạo khi viết dòng đầu tiên. Bạn cũng có thể tạo ngay hoặc tự nhập hướng dẫn.")
         layout.addWidget(self.editor)
         self.info=QLabel("Áp dụng cho các lần viết sau của cùng mẫu. Bài đã lưu được giữ nguyên.")
         self.info.setWordWrap(True)
@@ -112,7 +112,7 @@ class PromptDialog(QDialog):
         self.worker.finished.connect(self.finished_prompt)
         bar=QHBoxLayout()
         layout.addLayout(bar)
-        self.create=QPushButton("Tạo bằng Gemini")
+        self.create=QPushButton("Tạo bằng AI")
         self.create.clicked.connect(self.start_prompt)
         bar.addWidget(self.create)
         bar.addStretch()

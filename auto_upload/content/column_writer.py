@@ -7,13 +7,13 @@ from auto_upload.content.fact_guard import Evidence, normal
 
 TASK = """Viết bài tiếng Việt tự nhiên như tư vấn trực tiếp cho một người đang cân nhắc mẫu cụ thể.
 Ưu tiên góc biên tập được giao. Mở bài đi thẳng vào chi tiết giúp nhận ra mẫu, tránh lời chào.
-Viết đúng 3 mục khác ý, mỗi mục có tiêu đề riêng và 6 đoạn văn phân cách bằng xuống dòng, mỗi đoạn 55–65 từ, mỗi câu tối đa 20 từ.
-Thân bài bắt buộc 1.000–1.200 từ, mỗi mục 350–380 từ có căn cứ. Đừng chép lại bảng hay lặp các lời khuyên.
+Viết đúng 6 mục khác ý, mỗi mục có tiêu đề riêng và 4 đoạn văn phân cách bằng xuống dòng, mỗi đoạn 42–48 từ, mỗi câu tối đa 20 từ.
+Thân bài bắt buộc 1.000–1.200 từ, mỗi mục 170–190 từ có căn cứ. Đừng chép lại bảng hay lặp các lời khuyên.
 Nêu đúng tất cả giá trị, đơn vị và tên biến thể trong phần chính. Mỗi mục khai thác một câu hỏi
 thực tế, có thể giải thích cách đọc thông số, giới hạn của dữ liệu hoặc câu cần hỏi người bán.
 Không suy ra hiệu năng, trải nghiệm, màu vỏ, bộ phận dùng vật liệu, hoàn cảnh sử dụng hay lợi ích.
 Không bịa mẫu đối chiếu, thông số hoặc số liệu minh họa. Không nói về file, nguồn, bảng, catalogue.
-Dùng nguyên focus một lần trong mở bài, hai tiêu đề phụ và một lần ở thân từng mục, đổi vị trí tự nhiên.
+Dùng nguyên focus một lần trong mở bài, đúng 5 trong 6 tiêu đề phụ và một lần ở thân từng mục, đổi vị trí tự nhiên.
 Viết thêm short_description 20–40 từ và meta_description 140–155 ký tự có focus, khác lời mở bài.
 Mỗi câu 9–15 từ, kể cả mô tả ngắn (2–3 câu). Viết cụ thể, không văn giới thiệu chung chung.
 Tránh "sở hữu", "cơ bản", "thông số kỹ thuật", "được ghi nhận", "lựa chọn", "sản phẩm này".
@@ -44,10 +44,14 @@ class Passage(BaseModel):
 
 class Draft(BaseModel):
     introduction: str
-    sections: list[Passage] = Field(min_length=3,max_length=3)
+    sections: list[Passage] = Field(min_length=3,max_length=6)
     short_description: str
     meta_description: str
     review_reason: str
+
+
+class SixSections(Draft):
+    sections: list[Passage] = Field(min_length=6,max_length=6)
 
 
 class Verdict(BaseModel):
@@ -68,7 +72,7 @@ def direction(fields, index):
             "Phân biệt tên màu ánh sáng với màu của chiếc đèn. Nêu cách kiểm tra khi ảnh khó phân biệt. "
             "Sau đó chỉ ra cách đối chiếu công suất và vật liệu để nhận ra mẫu. "
             "Kết bằng một câu nhắn cụ thể nhờ cửa hàng xác nhận điều còn thiếu.",
-            "Mở bằng câu hỏi về số W. Viết đúng ba tiêu đề dạng câu hỏi của người mua. "
+            "Mở bằng câu hỏi về số W. Viết đúng sáu tiêu đề dạng câu hỏi của người mua. "
             "Lần lượt giải đáp số W cho biết gì, cần hỏi gì để biết độ sáng, "
             "và vật liệu đã cho biết gì về từng bộ phận. Nêu tên màu ánh sáng trong phần giải đáp.",
         )[index]
@@ -171,10 +175,13 @@ def integrate(base, draft, source, rejected):
             base[key] = texts[key]
     # Keep a heading together with its paragraph. Never mix two unrelated topics.
     for i,section in enumerate(draft.sections):
-        if i<2 and focus not in normal(section.heading) and sum(focus in normal(s.heading) for s in draft.sections)<2:
-            section.heading = base["sections"][i]["heading"]
-        if not blocked.intersection({f"h{i}",f"p{i}"}):
-            base["sections"][i] = dict(heading=section.heading,paragraphs=[p.strip() for p in section.text.splitlines() if p.strip()])
+        if blocked.intersection({f"h{i}",f"p{i}"}):
+            continue
+        accepted=dict(heading=section.heading,paragraphs=[p.strip() for p in section.text.splitlines() if p.strip()])
+        if i<len(base["sections"]):
+            base["sections"][i]=accepted
+        else:
+            base["sections"].append(accepted)
     if any(key.startswith(("p","h")) for key in blocked):
         base["review_reason"] += " Đã thay phần cần đối chiếu bằng dữ kiện gốc. Kiểm tra lại mạch bài."
     return sorted(blocked)

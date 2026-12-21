@@ -17,7 +17,7 @@ from auto_upload.pdf.product_json import write_record
 from auto_upload.publishing.wordpress_client import Publisher, valid_url
 from auto_upload.content.seo_checks import audit, require_length, editorial_issues
 from auto_upload.content.optimized_writer import optimized
-from auto_upload.content.model_pool import default_fallbacks
+from auto_upload.content.model_pool import default_fallbacks, google_config
 from keyring.backends.Windows import WinVaultKeyring
 
 SERVICE = "Catalogue Automation"
@@ -26,10 +26,13 @@ vault = WinVaultKeyring()
 
 def secret(name, env):
     from auto_upload import channels
-    if channels.active and channels.active.get("id") and env in channels.KEYS:
+    if channels.active and env in channels.AI_KEYS and channels.active.get("ai",{}).get("free") and env!="OPENROUTER_API_KEY":
+        raise ValueError("Chỉ miễn phí · tính năng này cần nhà cung cấp khác.")
+    if channels.active and channels.active.get("id") and env in (*channels.KEYS,*channels.AI_KEYS):
         value=vault.get_password(SERVICE,channels.credential_id(channels.active,env))
     else:
-        value = os.environ.get(env) or vault.get_password(SERVICE,name)
+        value = vault.get_password(SERVICE,"desktop-default:"+env) if channels.active and env in channels.AI_KEYS else None
+        value = value or os.environ.get(env) or vault.get_password(SERVICE,name)
     if not value:
         raise ValueError("Chưa cấu hình thông tin xác thực cho "+name)
     return value
@@ -61,7 +64,7 @@ def sidecar(path):
     return path.with_name(path.stem+"_ai.json")
 
 
-FAST_VERSION = "fast-7-editor-2"
+FAST_VERSION = "fast-9-shared-2"
 
 
 def writer_key(key, strategy="fast", fallback=None):
@@ -69,7 +72,51 @@ def writer_key(key, strategy="fast", fallback=None):
     return digest([key, strategy, fallback, version])
 
 
+def pending_file(path):
+    return HOME/"pending_editor"/(digest(str(path.resolve()))+".json")
+
+
+def pending_preview(path,product):
+    file=pending_file(path)
+    if not file.exists():return None
+    try:data=read(file)
+    except (OSError,ValueError):return None
+    if not isinstance(data,dict):return None
+    if data.get("source")!=digest(product):return None
+    current=sidecar(path)
+    if current.exists() and (not data.get("previous") or data["previous"]!=file_hash(current)):
+        return None
+    return data
+
+
+def file_hash(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest() if file.exists() else None
+
+
+def keep_preview(path,product,data,file):
+    data["source"]=digest(product)
+    data["seo_preflight"]=audit(product,data["content"])
+    data["editorial_blocks"]=editorial_issues(product,data,path=path)
+    data["content"]["requires_review"]=True
+    current=sidecar(path)
+    if current.exists():
+        data["previous"]=file_hash(current)
+        from auto_upload.product_review import archive,record
+        archive(path,data)
+        write_record(file,data)
+        record(path,product,data,stage="Bản chờ sửa")
+    else:
+        save(path,product,data)
+    return data
+
+
 def save(path,product,data):
+    if data.get("editorial_blocks") or data.get("editorial_standard"):
+        data["editorial_blocks"]=editorial_issues(product,data,path=path)
+        if data["editorial_blocks"]:
+            data["content"]["requires_review"]=True
+    from auto_upload.content.enrichment import vocabulary
+    data["seo_vocabulary"]=vocabulary(product,data["content"])
     data["source"] = digest(product)
     data["seo_preflight"] = audit(product,data["content"])
     target = sidecar(path)
@@ -85,11 +132,14 @@ def save(path,product,data):
             if old != data:
                 write_record(versions/(digest(old)+".json"),old)
     write_record(target,data)
+    from auto_upload.product_review import record
+    record(path,product,data,stage="Tự sửa" if data.get("repair_status") else "Lưu bài")
     from auto_upload.ui.article_preview import export
     export(path)
 
 
 def generate_response(client,model,contents,config):
+    config = google_config(model.removeprefix("models/"),config)
     if model.removeprefix("models/")!="gemini-4-hydrogen":
         return client.models.generate_content(model=model,contents=contents,config=config)
     from types import SimpleNamespace
@@ -129,8 +179,7 @@ def generate_article(client,rate,model,key,contents,config,version,product,fallb
             history.append({"errors":issues})
         else:
             report = audit(product,candidate["content"])
-            issues = [label for label,ok in report["checks"].items()
-                      if ok is False and not label.startswith(("GTIN","SKU","Ảnh sản phẩm"))]
+            issues = editorial_issues(product,candidate)
             if candidate["content"]["requires_review"]:
                 issues.append(report["review"] or "Kiểm tra dữ liệu nguồn")
             history.append({"issues":issues,"words":report["main_words"],"usage":candidate["usage"]})
@@ -191,6 +240,10 @@ def run_ai(args):
                     if digest(product)!=entry["source"]:
                         raise ValueError("Dữ liệu nguồn đã thay đổi từ lúc gửi Batch")
                     data = result(output.response,manifest["model"],entry["key"],manifest["version"],"batch",product)
+                    if editorial_issues(product,data,path=path):
+                        keep_preview(path,product,data,pending_file(path))
+                        print(path,"Cần kiểm tra",data["seo_preflight"]["main_words"],"từ")
+                        continue
                     require_length(data["content"])
                     write_record(HOME/"cache"/(entry["key"]+".json"),data)
                     save(path,product,data)
@@ -268,11 +321,9 @@ def run_ai(args):
             for path,product,key,future in tasks:
                 try:
                     data = dict(future.result())
-                    if args.strategy=="fast" and editorial_issues(product,data):
-                        data["source"]=digest(product)
-                        data["seo_preflight"]=audit(product,data["content"])
-                        write_record(HOME/"pending_editor"/(digest(str(path.resolve()))+".json"),data)
-                        print(path,"Chờ bổ sung",data["seo_preflight"]["main_words"],"từ")
+                    if editorial_issues(product,data,path=path):
+                        keep_preview(path,product,data,pending_file(path))
+                        print(path,"Cần kiểm tra",data["seo_preflight"]["main_words"],"từ")
                         continue
                     require_length(data["content"])
                     write_record(cache/(key+".json"),data)
@@ -295,10 +346,10 @@ def reuse(path,product,cache,key,force):
         if candidate.is_file():
             try:
                 value = read(candidate)
-                if not isinstance(value,dict) or value.get("key")!=key:
+                if not isinstance(value,dict) or value.get("editorial_blocks") or value.get("key")!=key:
                     continue
                 require_length(validate(json.dumps(value["content"])))
-                if value.get("prompt_version")==FAST_VERSION and editorial_issues(product,value):
+                if editorial_issues(product,value,path=path):
                     continue
             except (ValueError,KeyError,TypeError):
                 continue
@@ -347,6 +398,8 @@ def run_wp(args):
                     continue
                 seen.add(sku)
                 ai = read(sidecar(path))
+                if args.apply and (ai.get("editorial_blocks") or (ai.get("editorial_standard") and editorial_issues(product,ai,path=path))):
+                    raise ValueError("Bản cần sửa chưa thể gửi lên web.")
                 if ai["source"]!=digest(product):
                     raise ValueError("Dữ liệu PDF đã thay đổi. Cần chạy Gemini lại.")
                 if not args.apply:

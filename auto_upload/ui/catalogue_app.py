@@ -1,5 +1,12 @@
-"""Desktop catalogue workspace. No network or publication on startup."""
+"""Desktop catalogue workspace. Optional read-only schedule sync on startup."""
 import sys
+import unicodedata
+
+
+def folded(text):
+    return "".join(c for c in unicodedata.normalize("NFD",text.casefold().replace("đ","d"))
+                   if not unicodedata.combining(c)).strip()
+
 from html import escape
 import csv
 import sqlite3
@@ -12,7 +19,7 @@ from pathlib import Path
 from functools import partial
 from dotenv import load_dotenv
 from PySide6.QtCore import Qt,QSize,QTimer,QUrl,QSettings,QLockFile
-from PySide6.QtGui import QIcon,QImageReader,QDesktopServices,QPixmap
+from PySide6.QtGui import QShortcut,QIcon,QImageReader,QDesktopServices,QPixmap
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QHBoxLayout,QVBoxLayout,
     QLabel,QPushButton,QFileDialog,QMessageBox,QComboBox,QLineEdit,QTableWidget,QTableWidgetItem,
     QHeaderView,QAbstractItemView,QStackedWidget,QProgressBar,QTextBrowser,QPlainTextEdit,QDialog,
@@ -27,16 +34,14 @@ from auto_upload.content.product_assets import prepare_photo,photo_path,match_ph
 from auto_upload.ui.generation_log import GenerationLog
 from auto_upload.content.model_pool import model_order
 from auto_upload.content.seo_checks import MIN_WORDS, MAX_WORDS
-from auto_upload.ui.schedule_dialog import PlanDialog,SchedulePanel,blocker
-from auto_upload.ui.theme import apply_theme,StatusBadge,role
+from auto_upload.ui.schedule_dialog import PlanDialog,SchedulePanel,blocker,immediate_blocker,overdue
+from auto_upload.ui.theme import apply_theme,StatusBadge,role,STATUS,published,set_status
 from auto_upload.ui.article_preview import export,render_preview
 from auto_upload.ui.review_panel import ReviewPanel
 from auto_upload.ui.pdf_pane import PdfPane
 from auto_upload.ui.import_pane import ImportPane
 
 from auto_upload import ROOT as APP
-STATUS={"draft":"Bản nháp","future":"Đã hẹn","publish":"Đã đăng","pending":"Chờ web duyệt",
-        "private":"Riêng tư","trash":"Thùng rác"}
 
 
 def button(line,title,fn,primary=False):
@@ -137,7 +142,7 @@ class Manager(ProjectActions,QMainWindow):
         outer.addWidget(self.stack,1)
         self.pdf=PdfPane()
         self.pdf.saved.connect(self.after_pdf)
-        self.imports=ImportPane(self.pdf,lambda:(self.model.currentText().strip(),self.fallbacks.text()),self)
+        self.imports=ImportPane(self.pdf,lambda:(self.channels.items[self.channels.current]["model"],self.channels.items[self.channels.current]["fallback"]),self)
         self.imports.photo.saved.connect(self.after_photo)
         self.stack.addWidget(self.imports)
         self.imports.photo.researched.connect(self.save_research)
@@ -160,6 +165,8 @@ class Manager(ProjectActions,QMainWindow):
         self.report_stats.setWordWrap(True)
         self.report_stats.setObjectName("summary")
         report_bar.addWidget(self.report_stats,1)
+        from auto_upload.ui.quality import model_report
+        button(report_bar,"Chất lượng và chi phí AI",lambda:model_report(self))
         button(report_bar,"Xuất Excel",self.export_report)
         report_layout.addWidget(self.report,1)
         self.stack.addWidget(reports)
@@ -187,6 +194,9 @@ class Manager(ProjectActions,QMainWindow):
         if (HOME/"desktop.sqlite").is_file():self.backup_databases(automatic=True)
         self.init_projects(HOME,APP)
         if not self.project:self.imports.board.refresh()
+        if self.sync_enabled():
+            scope=(self.site,self.index)
+            QTimer.singleShot(500,lambda:self.sync_due() if scope==(self.site,self.index) and self.sync_enabled() else None)
 
     def switch_theme(self):
         app=QApplication.instance()
@@ -208,6 +218,7 @@ class Manager(ProjectActions,QMainWindow):
         box=QVBoxLayout(page)
         box.setContentsMargins(0,6,0,0)
         self.selected=set()
+        self.ai_activity={}
         self.group=""
         self.cards=[]
         self.views={}
@@ -221,9 +232,15 @@ class Manager(ProjectActions,QMainWindow):
         top.addStretch()
         self.latest_links=set()
         self.links_button=button(top,"Link bài đăng",self.open_links,True)
+        self.write_ai_button=QPushButton("Chọn AI")
+        self.write_ai_button.setObjectName("importTab")
+        top.addWidget(self.write_ai_button)
         self.product_tools=QPushButton("Công cụ")
         tools=QMenu(self.product_tools)
-        tools.addAction("Tiếp tục hàng đợi AI",self.resume_writing)
+        from auto_upload.ui.ai_compare import compare
+        tools.addAction("So sánh AI · thử 1–5 bài",lambda:compare(self))
+        tools.addAction("Thư viện thẻ",self.tag_library)
+        self.queue_button=button(top,"Hàng đợi AI",self.resume_writing)
         self.template_button=tools.addAction("Prompt mẫu",self.template_prompt)
         tools.addSeparator()
         tools.addAction("Sửa giá dòng xem trước",self.edit_price)
@@ -251,7 +268,7 @@ class Manager(ProjectActions,QMainWindow):
         filters=line(box)
         self.query=QLineEdit()
         self.query.setClearButtonEnabled(True)
-        self.query.setPlaceholderText("Tìm tên sản phẩm, SKU hoặc nhóm nhỏ…")
+        self.query.setPlaceholderText("Tìm tên, SKU hoặc nhóm · Có thể gõ không dấu (Ctrl+F)")
         filters.addWidget(self.query,1)
         self.filter=QComboBox()
         filters.addWidget(self.filter)
@@ -259,13 +276,26 @@ class Manager(ProjectActions,QMainWindow):
         button(filters,"Bỏ chọn tất cả",partial(self.mark,False))
         self.query.textChanged.connect(self.apply_filter)
         self.filter.currentIndexChanged.connect(self.apply_filter)
+        self.quick_filters=line(box)
+        self.quick_chips={}
+        for name in ("Mọi trạng thái","Đã chọn","Chưa viết","Đang xử lý AI","Cần kiểm tra","Đã duyệt","Đã đăng","Lỗi"):
+            chip=button(self.quick_filters,name,lambda n=name:self.select_chip(n))
+            chip.setCheckable(True)
+            chip.setObjectName("importTab")
+            self.quick_chips[name]=chip
+        self.quick_filters.addStretch()
+        self.keep_visible=button(self.quick_filters,"Chỉ giữ dòng hiện",self.keep_current)
+        self.keep_visible.hide()
         split=QSplitter()
         split.setChildrenCollapsible(False)
         split.setHandleWidth(10)
         box.addWidget(split,1)
-        self.table=QTableWidget(0,8)
+        self.table=QTableWidget(0,10)
+        self.table.setColumnWidth(9,142)
+        self.table.setItemDelegateForColumn(8,StatusBadge(self.table))
+        self.table.setColumnWidth(8,112)
         self.table.setItemDelegateForColumn(6,StatusBadge(self.table))
-        self.table.setHorizontalHeaderLabels(["","STT","SKU","Sản phẩm","Giá lẻ","SEO","Trạng thái","Giờ VN"])
+        self.table.setHorizontalHeaderLabels(["","STT","SKU","Sản phẩm","Giá lẻ","SEO","Website","Giờ VN","Viết AI","Vấn đề"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -273,12 +303,18 @@ class Manager(ProjectActions,QMainWindow):
         self.table.verticalHeader().setDefaultSectionSize(46)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
-        for i,w in enumerate([36,48,127,210,98,64,119,135]):self.table.setColumnWidth(i,w)
+        for i,w in enumerate([35,39,114,210,82,78,99,134]):self.table.setColumnWidth(i,w)
         self.table.horizontalHeader().setMinimumSectionSize(34)
         self.table.horizontalHeader().setSectionResizeMode(3,QHeaderView.Stretch)
         self.table.currentCellChanged.connect(self.details)
         self.table.itemChanged.connect(self.check_item)
-        self.table.cellDoubleClicked.connect(lambda r,c:self.preview() if c else None)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.row_menu)
+        for key,fn in (("Ctrl+F",self.query.setFocus),("Ctrl+Return",self.preview),("F5",self.reload)):
+            shortcut=QShortcut(key,self.query.parentWidget())
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(fn)
+        self.table.cellDoubleClicked.connect(lambda r,c:self.product_detail() if c else None)
         left=QSplitter(Qt.Vertical)
         left.setHandleWidth(9)
         left.setChildrenCollapsible(False)
@@ -300,6 +336,7 @@ class Manager(ProjectActions,QMainWindow):
         header.addStretch()
         self.log_toggle=button(header,"Ẩn nhật ký",self.toggle_log)
         self.expand=button(header,"Mở rộng",self.preview)
+        self.detail_button=button(header,"Chi tiết",self.product_detail,True)
         self.info=QTextBrowser()
         self.info.setOpenLinks(False)
         self.info.setObjectName("article")
@@ -313,7 +350,7 @@ class Manager(ProjectActions,QMainWindow):
         self.edit_btn=button(edits,"Sửa bài",self.edit)
         self.feedback_btn=button(edits,"Góp ý AI",self.review_feedback)
         role(self.feedback_btn,"approve")
-        self.feedback_btn.setToolTip("Góp ý cho Gemini viết lại bài")
+        self.feedback_btn.setToolTip("Góp ý cho AI viết lại bài")
         self.import_btn=button(edits,"Phiên bản",self.import_version)
         self.photo_btn=button(edits,"Ảnh",self.replace_photo)
         photo_menu=QMenu(self)
@@ -325,8 +362,10 @@ class Manager(ProjectActions,QMainWindow):
         self.side.addWidget(panel)
         self.planner=SchedulePanel()
         self.planner.preview.clicked.connect(lambda:self.action("Hẹn giờ"))
+        self.planner.month.clicked.connect(self.open_month)
         planner_scroll=QScrollArea()
         planner_scroll.setWidgetResizable(True)
+        planner_scroll.setFrameShape(QScrollArea.NoFrame)
         planner_scroll.setWidget(self.planner)
         self.side.addWidget(planner_scroll)
         split.addWidget(self.side)
@@ -348,6 +387,8 @@ class Manager(ProjectActions,QMainWindow):
         self.local_buttons=[button(actions,title,partial(self.action,job),job=="Viết AI")
                             for title,job in [("Viết lại","Viết lại"),("Duyệt bài","Duyệt"),("Viết bài AI","Viết AI")]]
         rewrite_menu=QMenu(self)
+        rewrite_menu.addAction("Sửa lỗi đang lọc cho các bài đã tích…",self.fix_filtered)
+        rewrite_menu.addAction("Chuẩn hóa SEO trên máy…",self.normalize_seo)
         rewrite_menu.addAction("Viết lại bài đã chọn",partial(self.action,"Viết lại"))
         rewrite_menu.addAction("Biên tập bài ngoài 1.000–1.200 từ",self.rewrite_short)
         rewrite_menu.addAction("Viết lại các bài bị cảnh báo trùng",self.rewrite_duplicates)
@@ -358,7 +399,12 @@ class Manager(ProjectActions,QMainWindow):
         menu=QMenu(self)
         menu.addAction("Đồng bộ bài đã chọn",lambda:self.action("Đồng bộ"))
         menu.addAction("Tải lại",self.reload)
-        menu.addAction("Xem lịch tháng",self.open_month)
+        menu.addAction("Lịch tuần và tháng",self.open_month)
+        menu.addAction("Kiểm tra tất cả lịch đã hẹn",self.sync_due)
+        auto=menu.addAction("Tự kiểm tra lịch khi mở ứng dụng")
+        auto.setCheckable(True)
+        menu.aboutToShow.connect(lambda:auto.setChecked(self.sync_enabled()))
+        auto.triggered.connect(lambda enabled:self.settings.setValue("syncDue/"+digest(self.site),enabled))
         menu.addSeparator()
         menu.addAction("Mở dòng hiện tại trên web",self.web)
         for title in ["Cập nhật nháp","Hủy lịch"]:
@@ -368,11 +414,76 @@ class Manager(ProjectActions,QMainWindow):
         actions.addWidget(more)
         self.draft_button=button(actions,"Lưu bản nháp",partial(self.action,"Lưu nháp"),True)
         self.draft_button.setToolTip("Tạo bản nháp riêng trên web. Không xuất bản hoặc ghi đè.")
-        self.public_button=button(actions,"Đăng công khai",partial(self.action,"Đăng ngay"))
-        role(self.public_button,"publish")
-        self.public_button.setToolTip("Công khai bản nháp trên web hoặc bài mới đã duyệt sau khi xác nhận.")
-        self.web_buttons=[more,self.draft_button,self.public_button]
+        self.public_button=self.planner.publish
+        self.public_button.clicked.connect(lambda:self.action("Đăng ngay"))
+        self.web_primary=QStackedWidget()
+        self.web_primary.addWidget(self.planner.publish)
+        self.web_primary.addWidget(self.planner.preview)
+        self.web_primary.setMinimumWidth(165)
+        self.planner.scheduled.toggled.connect(lambda enabled:self.web_primary.setCurrentIndex(int(enabled)))
+        self.web_primary.setCurrentIndex(int(self.planner.scheduled.isChecked()))
+        actions.addWidget(self.web_primary)
+        self.web_buttons=[more,self.draft_button,self.planner,self.web_primary]
+        if QApplication.primaryScreen().availableGeometry().height()<850:
+            self.log_toggle.setText("Hiện nhật ký")
         self.configure_view()
+
+    def select_chip(self,name):
+        self.filter.setCurrentText(name)
+        self.quick_chips[name].setChecked(True)
+
+    def keep_current(self):
+        paths={r["path"] for r in self.picked()}
+        self.table.blockSignals(True)
+        hidden=self.selected-paths
+        for i,r in enumerate(self.rows):
+            if r["path"] in hidden:self.table.item(i,0).setCheckState(Qt.Unchecked)
+        self.table.blockSignals(False)
+        self.selected=paths
+        self.count()
+
+    def row_menu(self,pos):
+        index=self.table.indexAt(pos)
+        if not index.isValid():return
+        self.table.setCurrentCell(index.row(),3)
+        row=self.current()
+        if not row:return
+        menu=QMenu(self.table)
+        menu.addAction("Sao chép SKU",lambda:QApplication.clipboard().setText(row["sku"]))
+        if not row.get("pending"):
+            from auto_upload.automation import pending_preview
+            from auto_upload.ui.article_preview import show
+            pending=pending_preview(row["path"],read(row["path"]))
+            if pending:menu.addAction("Xem bản AI cần sửa",lambda:show(self,row["path"],pending))
+        if row["valid"]:
+            menu.addAction("Xem bài · Ctrl+Enter",self.preview)
+            if not self.calendar:menu.addAction("Góp ý AI",lambda:self.review_feedback(row))
+        if row["pid"]:menu.addAction("Mở quản trị",self.web)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def remember_filters(self):
+        if not self.index:return
+        self.views[self.calendar]=(self.group,self.query.text(),self.filter.currentText())
+        self.settings.setValue("filters/"+digest(str(self.index)),json.dumps(self.views))
+
+    def restore_filters(self):
+        try:
+            saved=json.loads(self.settings.value("filters/"+digest(str(self.index))) or "{}")
+            for cal in (True,False):
+                values=saved.get(str(cal).lower())
+                if isinstance(values,list) and len(values)==3 and all(isinstance(x,str) for x in values):
+                    group,q,state=values
+                    self.views[cal]=(group,q,"Mọi trạng thái" if state=="Đã chọn" else state)
+        except (TypeError,ValueError,AttributeError):return
+        if self.calendar in self.views:
+            self.group,q,state=self.views[self.calendar]
+            self.query.blockSignals(True)
+            self.filter.blockSignals(True)
+            self.query.setText(q)
+            self.filter.setCurrentText(state)
+            self.query.blockSignals(False)
+            self.filter.blockSignals(False)
 
     def toggle_log(self):
         self.gen_log.setVisible(self.gen_log.isHidden())
@@ -380,23 +491,36 @@ class Manager(ProjectActions,QMainWindow):
 
     def configure_view(self):
         cal=self.calendar
+        for name,chip in self.quick_chips.items():
+            chip.setVisible(not cal or name not in ("Chưa viết","Đang xử lý AI","Cần kiểm tra"))
         self.links_button.setVisible(cal)
         self.product_tools.setVisible(not cal)
+        self.write_ai_button.setVisible(not cal)
+        self.queue_button.setVisible(not cal)
         self.template_button.setVisible(not cal and any(r.get("custom_layout") for r in self.items))
         self.auto_button.setVisible(not cal)
         self.gen_log.setVisible(not cal and self.log_toggle.text()=="Ẩn nhật ký")
-        self.heading.setText("Đăng bài · UTC+7" if cal else "Sản phẩm")
+        self.heading.setText("Đăng và lịch" if cal else "Sản phẩm")
         for b in self.local_buttons+[self.edit_btn,self.feedback_btn,self.import_btn,self.photo_btn]:b.setVisible(not cal)
         for b in self.web_buttons:b.setVisible(cal)
         self.side.setCurrentIndex(int(cal))
         self.group_strip.setVisible(not cal)
         self.table.setColumnHidden(7,not cal)
+        self.table.setColumnHidden(8,cal)
+        # Keep the product name readable. Problems remain visible in the preview and details.
+        self.table.setColumnHidden(9,True)
+        self.table.horizontalHeaderItem(6).setText("Trạng thái" if cal else "Website")
+        self.table.setColumnWidth(6,106 if cal else 87)
+        self.table.setColumnWidth(7,126)
         self.table.setColumnHidden(4,False)
         self.table.setColumnHidden(5,cal)
         self.filter.blockSignals(True)
         self.filter.clear()
-        self.filter.addItems(["Mọi trạng thái","Đã chọn","Có thể hẹn","Đã duyệt","Bản nháp","Đã hẹn","Đã đăng","Lỗi"] if cal else
-                             ["Mọi trạng thái","Đã chọn","Chờ tra cứu","Chưa nhận diện","Đã nhận diện","Chờ xác nhận","Chưa viết","Đã có bài","Chờ bổ sung","Dưới 1.000 từ","Chờ duyệt","Đã duyệt","Cần kiểm tra","Thiếu giá","Trùng SKU","Lỗi"])
+        self.filter.addItems(["Mọi trạng thái","Đã chọn","Có thể hẹn","Quá giờ","Cần đồng bộ","Đã duyệt","Bản nháp","Đã hẹn","Đã đăng","Lỗi"] if cal else
+                             ["Mọi trạng thái","Đã chọn","Chờ tra cứu","Chưa nhận diện","Đã nhận diện","Chờ xác nhận","Chưa viết","Đang xử lý AI","Đã có bài","Đã đăng","Bản nháp","Đã hẹn","Chờ bổ sung","Dưới 1.000 từ","Chờ duyệt","Đã duyệt","Cần kiểm tra","Thiếu giá","Trùng SKU","Lỗi"])
+        if not cal:
+            from auto_upload.product_review import LABELS
+            for code,label in LABELS.items():self.filter.addItem("Lỗi · "+label,code)
         self.filter.blockSignals(False)
 
     def build_groups(self):
@@ -412,7 +536,7 @@ class Manager(ProjectActions,QMainWindow):
             card.setCheckable(True)
             card.setChecked(name==self.group)
             card.setCursor(Qt.PointingHandCursor)
-            card.setMinimumWidth(161 if not i else 195)
+            card.setMinimumWidth(191 if not i else 195)
             card.setFixedHeight(74)
             card.setToolTip(name or "Tất cả sản phẩm")
             card.setObjectName("group")
@@ -477,6 +601,15 @@ class Manager(ProjectActions,QMainWindow):
         except Exception:
             QMessageBox.warning(self,"Lưu khóa","Windows Credential Manager chưa xác nhận thao tác.")
 
+    def protect(self,rows=(),photos=False):
+        from auto_upload.ui.transfer_dialog import protect_batch
+        return protect_batch(self,HOME,rows,photos)
+
+    def verify_project(self):
+        if not self.free() or not self.index:return
+        from auto_upload.ui.transfer_dialog import check_files
+        check_files(self)
+
     def backup_databases(self,automatic=False):
         if not self.free():return
         if automatic:
@@ -521,7 +654,7 @@ class Manager(ProjectActions,QMainWindow):
         stats=line(layout)
         self.overview_stats=[]
         self.stat_titles=[]
-        for caption in ("Sản phẩm","Bài đã viết","Bài đã duyệt","Đã hẹn · theo máy"):
+        for caption in ("Sản phẩm","Bài đã viết","Bài đã duyệt","Đã hẹn · theo máy","Đã đăng"):
             panel=QWidget()
             panel.setObjectName("panel")
             card=QVBoxLayout(panel)
@@ -535,8 +668,8 @@ class Manager(ProjectActions,QMainWindow):
         self.overview_progress=QProgressBar()
         self.overview_progress.setFixedHeight(28)
         layout.addWidget(self.overview_progress)
-        self.groups_table=QTableWidget(0,5)
-        self.groups_table.setHorizontalHeaderLabels(["Nhóm sản phẩm","Tổng","Chờ viết","Cần duyệt","Đã duyệt"])
+        self.groups_table=QTableWidget(0,6)
+        self.groups_table.setHorizontalHeaderLabels(["Nhóm sản phẩm","Tổng","Chờ viết","Cần duyệt","Đã duyệt","Đã đăng"])
         self.groups_table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         self.groups_table.verticalHeader().hide()
         self.groups_table.verticalHeader().setDefaultSectionSize(52)
@@ -554,6 +687,8 @@ class Manager(ProjectActions,QMainWindow):
         self.overview_detail.setWordWrap(True)
         layout.addWidget(self.overview_detail)
         actions=line(layout)
+        self.resume_button=button(actions,"Tiếp tục hàng đợi",self.restore_queue)
+        self.resume_button.hide()
         button(actions,"Xem sản phẩm thiếu giá",self.open_missing_prices)
         actions.addStretch()
         button(actions,"Đăng bài và hẹn giờ",lambda:self.page(2))
@@ -566,11 +701,15 @@ class Manager(ProjectActions,QMainWindow):
         self.query.clear()
         self.filter.setCurrentIndex(0)
         self.select_group(group)
+        if column==5:self.filter.setCurrentText("Đã đăng")
 
     def load_visible_images(self):
         if self.calendar or not self.table.isVisible():return
         t=self.table
-        for i in self.visible:
+        first=t.rowAt(0)
+        if first<0:return
+        for i in range(first,t.rowCount()):
+            if t.isRowHidden(i):continue
             y=t.rowViewportPosition(i)
             if y>=t.viewport().height():break
             if y < -t.rowHeight(i):continue
@@ -610,12 +749,15 @@ class Manager(ProjectActions,QMainWindow):
         self.stack.setCurrentIndex([0,1,1,2,3,4,5][n])
         if n==6:self.review.refresh()
         if n==5:
+            paths={r["path"] for r in self.items}
+            queued=sum(1 for _,row,_ in self.writing_queue.recoverable(self.site) if row["path"] in paths)
+            self.resume_button.setVisible(bool(queued))
             self.picker.show_projects()
             folder=bool(self.project and self.project["kind"] in ("folder","library"))
             self.file_panel.setVisible(folder)
             self.groups_table.setVisible(not folder)
-            for title,caption in zip(self.stat_titles,("Tệp ảnh","Đã tìm nguồn","Đã lưu sản phẩm","Bài đã viết") if folder else
-                                     ("Sản phẩm","Bài đã viết","Bài đã duyệt","Đã hẹn · theo máy")):
+            for title,caption in zip(self.stat_titles,("Tệp ảnh","Đã tìm nguồn","Đã lưu sản phẩm","Bài đã viết","Đã đăng") if folder else
+                                     ("Sản phẩm","Bài đã viết","Bài đã duyệt","Đã hẹn · theo máy","Đã đăng")):
                 title.setText(caption)
             if folder:
                 from auto_upload.photo_store import active as active_files
@@ -625,14 +767,14 @@ class Manager(ProjectActions,QMainWindow):
                 written=sum(e["written"] for e in active)
                 found=sum(bool(e.get("report",{}).get("sources")) or e["research"]=="Đã có nguồn" for e in active)
                 saved=sum(bool(e.get("record")) for e in active)
-                for label,value in zip(self.overview_stats,(len(active),found,saved,written)):label.setText(str(value))
+                for label,value in zip(self.overview_stats,(len(active),found,saved,written,sum(map(published,self.items)))):label.setText(str(value))
                 self.overview_progress.setRange(0,max(1,len(active)))
                 self.overview_progress.setValue(written)
                 self.overview_progress.setFormat(f"Đã viết {written}/{len(active)} bài")
                 self.overview_detail.setText(f'{len(active)-saved} ảnh chưa lưu sản phẩm   ·   {len(files)-len(active)} ảnh thiếu   ·   Nhấp đúp để mở ảnh hoặc bài viết')
                 return
             totals=(len(self.items),sum(r["valid"] for r in self.items),
-                    sum(r["ok"] for r in self.items),sum(r["remote"]=="future" for r in self.items))
+                    sum(r["ok"] for r in self.items),sum(r["remote"]=="future" for r in self.items),sum(map(published,self.items)))
             for label,total in zip(self.overview_stats,totals):label.setText(str(total))
             self.overview_progress.setRange(0,max(1,totals[0]))
             self.overview_progress.setValue(totals[1])
@@ -642,7 +784,7 @@ class Manager(ProjectActions,QMainWindow):
             for i,group in enumerate(groups):
                 rows=[r for r in self.items if r["group"]==group]
                 values=[group,len(rows),len(auto_write_rows(rows)),
-                        sum(r["valid"] and not r["ok"] for r in rows),sum(r["ok"] for r in rows)]
+                        sum(r["valid"] and not r["ok"] for r in rows),sum(r["ok"] for r in rows),sum(map(published,rows))]
                 for j,value in enumerate(values):
                     cell=QTableWidgetItem(str(value))
                     cell.setToolTip(f"{group} · Nhấn để mở danh sách")
@@ -650,9 +792,7 @@ class Manager(ProjectActions,QMainWindow):
                     self.groups_table.setItem(i,j,cell)
             missing=sum(not r["price"] for r in self.items)
             flagged=sum(bool(r["flags"]) or r["state"]=="Cần kiểm tra" for r in self.items)
-            paths={r["path"] for r in self.items}
-            queued=sum(1 for _,row,_ in self.writing_queue.recoverable(self.site) if row["path"] in paths)
-            self.overview_detail.setText(f"{missing} thiếu giá bán lẻ   ·   {flagged} cần kiểm tra dữ liệu hoặc nội dung   ·   {queued} bài chờ tiếp tục")
+            self.overview_detail.setText(f"{sum(map(overdue,self.items))} lịch quá giờ cần đồng bộ   ·   {missing} thiếu giá bán lẻ   ·   {flagged} cần kiểm tra dữ liệu hoặc nội dung   ·   {queued} bài chờ tiếp tục")
         if n==1:self.thumbs.start(50)
         if n in (1,2):
             if self.imports.board.job:self.populate()
@@ -665,7 +805,9 @@ class Manager(ProjectActions,QMainWindow):
             if self.calendar:
                 if hasattr(self,"visible"):
                     self.selected={r["path"] for r in self.picked()}
-                group,q,state="","","Đã chọn" if self.selected else "Mọi trạng thái"
+                group=""
+                if self.selected:q,state="","Đã chọn"
+                elif state=="Đã chọn":state="Mọi trạng thái"
             self.group=group if any(r["group"]==group for r in self.items+self.pending_photos()) else ""
             for key,b in self.cards:b.setChecked(key==self.group)
             self.query.blockSignals(True)
@@ -679,12 +821,13 @@ class Manager(ProjectActions,QMainWindow):
             tokens=Counter()
             for row in self.items:
                 if row["valid"]:tokens[row["model"]]+=row["usage"].get("total") or 0
-            self.report_stats.setText("Token các bản hiện tại · "+("   /   ".join(
+            self.report_stats.setText(f"{sum(map(published,self.items))} đã đăng   ·   Token các bản hiện tại · "+("   /   ".join(
                 f"{name}  {count:,}" for name,count in tokens.items()) or "Chưa có bài"))
             entries=self.store.project_events(r["sku"] for r in self.items)
             self.report.setRowCount(len(entries))
             for i,(at,sku,job,msg) in enumerate(entries):
-                result="Lỗi" if msg.startswith("Lỗi") else "Hoàn tất"
+                result=("Lỗi" if msg.startswith("Lỗi") else "Cần kiểm tra" if msg.startswith("Cần kiểm tra")
+                        else "Chờ sửa" if "chờ sửa" in msg.casefold() else "Hoàn tất")
                 for col,value in enumerate((at,sku,job,result,msg)):
                     item=QTableWidgetItem(value)
                     item.setToolTip(value)
@@ -719,6 +862,9 @@ class Manager(ProjectActions,QMainWindow):
             QMessageBox.warning(self,"Xuất Excel",friendly(exc))
 
     def free(self):
+        if getattr(getattr(self,"channel_panel",None),"testing",False):
+            self.status.setText("Đang kiểm tra kết nối…")
+            return False
         if self.job or self.pdf.proc or self.imports.photo.job or self.imports.board.job or self.imports.board.reference:
             self.status.setText("Đang xử lý. Vui lòng đợi trước khi bắt đầu tác vụ khác.")
             return False
@@ -782,9 +928,22 @@ class Manager(ProjectActions,QMainWindow):
         button(layout,"Đóng",dialog.accept)
         dialog.exec()
 
+    def sync_enabled(self):
+        return bool(self.site and str(self.settings.value("syncDue/"+digest(self.site),"false")).lower()=="true")
+
+    def sync_due(self):
+        if self.job or not self.index or self.imports.board.job:return
+        rows=[r for r in self.items if r["remote"]=="future" and not r["duplicate"] and r["sku"]]
+        if rows:self.launch("Đồng bộ",rows)
+        else:self.status.setText("Dự án không có lịch cần đồng bộ.")
+
     def open_month(self):
         from auto_upload.ui.schedule_dialog import MonthDialog
-        MonthDialog(self.items,self).exec()
+        dialog=MonthDialog(self.items,self)
+        if dialog.exec() and dialog.proposal and self.free():
+            row,when=dialog.proposal
+            plan=PlanDialog([row],self.store.remote(),self,[when],end_time=None)
+            if plan.exec():self.preflight("Hẹn giờ",[dict(row,when=plan.times[0])])
 
     def map_category(self):
         row=self.current()
@@ -827,6 +986,7 @@ class Manager(ProjectActions,QMainWindow):
                       f'{prices[r["sku"]]:,} ₫' if r["sku"] in prices else "Bỏ qua · thiếu giá sỉ") for r in rows]
             if prices and confirm_rows(self,"Xem trước công thức giá",["SKU","Sản phẩm","Giá đang dùng","Giá mới"],
                                        preview,"Lưu giá lẻ cục bộ"):
+                if not self.protect():return
                 self.store.set_prices(prices)
                 self.reload()
             elif missing and not prices:
@@ -852,6 +1012,7 @@ class Manager(ProjectActions,QMainWindow):
             updates=self.read_prices(filename,known)
             if updates and QMessageBox.question(self,"Nhập giá",f"Lưu {len(updates)} giá bán lẻ?",
                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
+                if not self.protect():return
                 self.store.set_prices(updates)
                 self.reload()
         except (OSError,ValueError,KeyError,ImportError) as exc:
@@ -924,7 +1085,10 @@ class Manager(ProjectActions,QMainWindow):
                 score="—"
                 words=None
                 valid=ok=False
+                tags=[]
+                needs_repair=False
                 state="Chưa viết"
+                problems=[]
                 warnings=[]
                 usage={}
                 seconds=0
@@ -933,25 +1097,41 @@ class Manager(ProjectActions,QMainWindow):
                     try:
                         a=article_for(path,p)
                         report=audit(p,a["content"])
-                        reason=a["content"].get("review_reason","")
+                        reason=" · ".join(a.get("editorial_blocks",[])) or a["content"].get("review_reason","")
                         usage=a.get("usage") or {}
                         seconds=sum(c.get("seconds",0) or 0 for c in a.get("calls",[]) if isinstance(c,dict))
+                        tags=a["content"]["keywords"]
                         valid=True
+                        needs_repair=bool(a.get("editorial_blocks") or any(v is False and not k.startswith("GTIN")
+                                          for k,v in report["checks"].items()))
                         score=str(sum(v is True for v in report["checks"].values()))+"/19"
                         words=report["main_words"]
                         ok=MIN_WORDS<=words<=MAX_WORDS and approved.get(str(path))==digest(a["content"])
                         state="Đã duyệt" if ok else ("Cần kiểm tra" if a["content"]["requires_review"] else "Chờ duyệt")
                         warnings=review.add(sku,a["content"])
-                        if not MIN_WORDS<=words<=MAX_WORDS or (warnings and not ok):state="Cần kiểm tra"
+                        from auto_upload.product_review import diagnose
+                        problems=diagnose(p,a,price=prices.get(sku),duplicates=warnings)
+                        if problems:
+                            reason=" · ".join(dict.fromkeys(i["text"] for i in problems if i["level"]=="edit"))[:260]
+                        if not MIN_WORDS<=words<=MAX_WORDS or ((needs_repair or warnings) and not ok):state="Cần kiểm tra"
                     except (ValueError,OSError,KeyError,TypeError,AttributeError):state="Cần kiểm tra"
+                from auto_upload.automation import pending_preview, pending_file
+                candidate=None
+                if pending_file(path).is_file():
+                    candidate=pending_preview(path,p)
+                candidate_score=None
+                if candidate:
+                    scorecard=audit(p,candidate["content"])
+                    ticks=sum(value is True for value in scorecard["checks"].values())
+                    candidate_score=f'{ticks}/19\n{scorecard["main_words"]:,} từ'
                 research=p.get("Nghiên cứu ảnh")
                 report=research.get("result",{}) if research else {}
                 source_state=("Từ PDF" if research is None else "Đã có nguồn" if report.get("sources")
                               else "Đã đọc nhãn" if report else "Nhập tay")
-                items.append(dict(path=path,protected=valid and approved.get(str(path))==digest(a["content"]),words=words,photo_source=p.get("Nguồn ảnh",{}),research=source_state,custom_layout=bool(p.get("Dữ liệu cột")),photo=photo_path(path,p),usage=usage,model=(a.get("model") or "Khác") if valid else "",seconds=seconds,reason=reason,sku=sku,name=p.get("Tên sản phẩm") or "Thiếu tên",stt=p.get("STT"),
+                items.append(dict(path=path,has_candidate=bool(candidate),candidate_score=candidate_score,protected=valid and approved.get(str(path))==digest(a["content"]),words=words,photo_source=p.get("Nguồn ảnh",{}),research=source_state,custom_layout=bool(p.get("Dữ liệu cột")),photo=photo_path(path,p),usage=usage,calls=a.get("calls",[]) if valid else [],model=(a.get("model") or "Khác") if valid else "",seconds=seconds,reason=reason,sku=sku,name=p.get("Tên sản phẩm") or "Thiếu tên",stt=p.get("STT"),
                     group=p.get("Tiêu đề bảng") or "Khác",subgroup=p.get("Nhóm hàng") or "",source=source,
                     price=prices.get(sku,p.get("Giá quy đổi (VND)",{}).get("Giá bán lẻ đề xuất")),pid=pid,remote=st,due=due,
-                    state=state,score=score,valid=valid,ok=ok,seo_duplicates=warnings,
+                    problems=problems,state=state,score=score,tags=tags,needs_repair=needs_repair,valid=valid,ok=ok,seo_duplicates=warnings,
                     flags=[*(p.get("Cần kiểm tra") or []),*warnings]))
         except Exception as e:
             QMessageBox.warning(self,"Catalogue",friendly(e))
@@ -968,9 +1148,13 @@ class Manager(ProjectActions,QMainWindow):
                 if local and self.project and self.project["kind"]=="folder":
                     entry=self.project_data["files"].get(r["photo_source"].get("file"),{})
                     msg=entry.get("write_error","")
-                if local and msg.startswith("Chờ bổ sung") and not r["ok"]:
-                    r.update(state="Chờ bổ sung",reason=msg)
+                if local and msg.startswith("Chờ bổ sung") and not r["valid"]:
+                    from auto_upload.automation import pending_file
+                    r.update(state="Cần kiểm tra" if pending_file(r["path"]).exists() else "Chờ bổ sung",reason=msg)
                 r[key]=msg if msg.startswith("Lỗi") else ""
+            from auto_upload.product_review import failure,issue
+            if r["error"]:r["problems"].insert(0,failure(r["error"]))
+            if not r["valid"] and not r["price"]:r["problems"].append(issue("MISSING_PRICE","Thiếu giá","Nhập giá",level="source"))
             r["status"]=STATUS.get(r["remote"],r["state"])
             if not r["sku"]:r["status"]="Cần kiểm tra"
             if r["duplicate"]:r["status"]="Trùng SKU"
@@ -982,6 +1166,11 @@ class Manager(ProjectActions,QMainWindow):
                     row["needs_identity"]=True
                     row["status"]="Cần xác nhận"
         self.items=items
+        self.ai_activity.clear()
+        # Invalidate thumbnails even when a replacement keeps its filename.
+        for i in self.visible if hasattr(self,"visible") else ():
+            cell=self.table.item(i,3)
+            if cell and not cell.icon().isNull():cell.setIcon(QIcon())
         self.sync_project()
         self.refresh_photos()
         self.template_button.setVisible(not self.calendar and any(r.get("custom_layout") for r in items))
@@ -991,6 +1180,13 @@ class Manager(ProjectActions,QMainWindow):
                 self.writing_queue.reconcile(self.site, items)
             finally:
                 self.writer_lock.unlock()
+        queue_labels={"pending":"Chờ viết","running":"Chờ tiếp tục",
+                      "repair_pending":"Chờ sửa","repair_running":"Chờ sửa"}
+        known={row["path"].resolve():row for row in items}
+        for _,task,state in self.writing_queue.recoverable(self.site):
+            row=known.get(task["path"])
+            if row and state in queue_labels and task["source"]==row["source"] and task["sku"]==row["sku"]:
+                self.ai_activity[row["path"]]=(queue_labels[state],"Có thể tiếp tục từ Hàng đợi AI.")
         self.settings.setValue("index",str(self.index))
         self.selected.intersection_update(r["path"] for r in items)
         self.build_groups()
@@ -1004,15 +1200,33 @@ class Manager(ProjectActions,QMainWindow):
             self.rows=sorted(self.items,key=lambda r:(not r["due"],r["due"] or ""))
         t=self.table
         t.blockSignals(True)
-        t.clearContents()
+        t.setUpdatesEnabled(False)
         t.setRowCount(len(self.rows))
+        old=getattr(self,"row_snapshots",{})
+        self.row_snapshots={}
         for i,r in enumerate(self.rows):
+            if "_search" not in r:r["_search"]=folded(" ".join(str(r.get(k) or "") for k in ("sku","name","subgroup","pending")))
             when=from_server(r["due"]).strftime("%d/%m/%y %H:%M") if r["due"] else ""
+            if overdue(r):when="Quá giờ\n"+when
             price=f'{r["price"]:,} ₫'.replace(",",".") if r["price"] is not None else "—"
-            state=r["status"] if self.calendar or not r["sku"] or r["duplicate"] else r["state"]
+            blocked=not r["sku"] or r.get("duplicate") or r.get("needs_identity")
+            state=r["status"] if blocked else r["state"]
             error=r["web_error" if self.calendar else "error"]
             if error:state="Lỗi"
-            for j,text in enumerate(["",r["stt"] or "—",r["sku"],r["name"],price,r["score"],state,when]):
+            default_state="Cần kiểm tra" if r.get("has_candidate") else state
+            writing,stage_detail=self.ai_activity.get(r["path"],(default_state,""))
+            score=r["score"]+(f'\n{r["words"]:,} từ' if r.get("words") is not None else "")
+            if not self.calendar and r.get("candidate_score"):score=r["candidate_score"]
+            notes=list(dict.fromkeys(i["text"] for i in r.get("problems",[])))
+            problem=notes[0].split(" · ")[0] if notes else "—"
+            signature=(self.calendar,tuple(notes),r["path"],r["stt"],r["sku"],r["name"],price,score,state,when,
+                       r["reason"],r.get("remote"),error,blocked,r.get("pending"),r.get("photo"),writing,stage_detail)
+            self.row_snapshots[i]=signature
+            if old.get(i)==signature and t.item(i,0) is not None:
+                if not r.get("pending"):
+                    t.item(i,0).setCheckState(Qt.Checked if r["path"] in self.selected else Qt.Unchecked)
+                continue
+            for j,text in enumerate(["",r["stt"] or "—",r["sku"],r["name"],price,score,state,when,writing,problem]):
                 cell=QTableWidgetItem(str(text))
                 if not j and not r.get("pending"):cell.setCheckState(Qt.Checked if r["path"] in self.selected else Qt.Unchecked)
                 if j in (1,5):cell.setTextAlignment(Qt.AlignCenter)
@@ -1021,46 +1235,67 @@ class Manager(ProjectActions,QMainWindow):
                     font.setBold(True)
                     cell.setFont(font)
                 cell.setToolTip(error or (r["reason"] if j==6 else "") or str(text))
+                if j==6 and not blocked and not r.get("pending"):
+                    if self.calendar:set_status(cell,state,r["remote"],error or r["reason"])
+                    else:
+                        cell.setText(STATUS.get(r["remote"],"—"))
+                        cell.setToolTip("Trên máy · "+state+"\nWeb · "+STATUS.get(r["remote"],"Chưa đồng bộ"))
+                if j==6 and not self.calendar and (blocked or r.get("pending")):cell.setText("—")
+                if j==8:cell.setToolTip(stage_detail or error or r["reason"] or writing)
+                if j==9:cell.setToolTip("\n".join(notes))
                 t.setItem(i,j,cell)
+        t.setUpdatesEnabled(True)
         t.blockSignals(False)
+        posted=sum(map(published,self.items))
+        self.summary.setToolTip("Trạng thái web theo lần đồng bộ gần nhất của kênh đang chọn.")
         self.summary.setText(f'{sum(r["valid"] for r in self.items)} bài đã viết    ·    '
             f'{sum(r["ok"] for r in self.items)} đã duyệt    ·    '
-            f'{sum(bool(r["due"]) for r in self.items)} đã hẹn' if self.items else "Chọn PDF hoặc ảnh ở tab Nhập dữ liệu để bắt đầu")
+            f'{sum(bool(r["due"]) for r in self.items)} đã hẹn    ·    {posted} đã đăng' if self.items else "Chọn PDF hoặc ảnh ở tab Nhập dữ liệu để bắt đầu")
         waiting=len(self.rows)-len(self.items)
         if self.calendar and not self.rows and self.project:
             self.summary.setText("Chưa có sản phẩm đã xác nhận trong dự án này.")
         if waiting:
-            self.summary.setText(f"{waiting} ảnh chờ xử lý   ·   {len(self.items)} sản phẩm đã lưu   ·   Nhấp đúp ảnh để nhập thông tin")
+            self.summary.setText(f"{waiting} ảnh chờ xử lý   ·   {len(self.items)} sản phẩm đã lưu   ·   {posted} đã đăng   ·   Nhấp đúp ảnh để nhập thông tin")
         self.apply_filter(focus=focus)
 
     def apply_filter(self,*args,focus=None):
         if not hasattr(self,"rows"):return
-        q=self.query.text().casefold().strip()
+        before=len(self.picked()) if hasattr(self,"visible") and all(i<len(self.rows) for i in self.visible) else 0
+        q=folded(self.query.text())
         f=self.filter.currentText()
+        for name,chip in self.quick_chips.items():chip.setChecked(name==f)
         self.visible=[]
         self.table.blockSignals(True)
         target=None
         for i,r in enumerate(self.rows):
             if r.get("pending"):
-                yes=(not self.group or self.group==r["group"]) and q in (r["sku"]+" "+r["name"]+" "+r["pending"]).casefold() and (
+                yes=(not self.group or self.group==r["group"]) and q in r["_search"] and (
                     not self.filter.currentIndex() or f==r["state"] or (f=="Lỗi" and bool(r["error"])))
             else:
-                yes=(q in (r["sku"]+" "+r["name"]+" "+r["subgroup"]).casefold() and
+                yes=(q in r["_search"] and
                  (not self.group or self.group==r["group"]) and
-                 (not self.filter.currentIndex() or f==r["state"] or (self.calendar and f==r["status"]) or
+                 (not self.filter.currentIndex() or f==r["state"] or f==r["status"] or
+                  (self.filter.currentData() and any(x["code"]==self.filter.currentData() for x in r["problems"])) or
                   (f=="Đã chọn" and r["path"] in self.selected) or (f=="Đã có bài" and r["valid"]) or
                   (f=="Dưới 1.000 từ" and r["valid"] and r["words"]<MIN_WORDS) or
-                  (f=="Có thể hẹn" and not blocker(r)) or (f=="Thiếu giá" and not r["price"]) or
-                  (f=="Trùng SKU" and r["duplicate"]) or (f=="Lỗi" and r["web_error" if self.calendar else "error"]) or
-                  (f=="Cần kiểm tra" and (r["flags"] or not r["sku"]))))
+                  (f=="Quá giờ" and overdue(r)) or (f=="Có thể hẹn" and not blocker(r)) or (f=="Thiếu giá" and not r["price"]) or
+                  (f=="Trùng SKU" and r["duplicate"]) or (f=="Lỗi" and bool(r["web_error" if self.calendar else "error"])) or
+                  (f=="Đang xử lý AI" and r["path"] in self.ai_activity) or
+                  (f=="Cần kiểm tra" and (r["flags"] or not r["sku"] or r.get("has_candidate")))))
             self.table.setRowHidden(i,not yes)
             if yes:
                 self.visible.append(i)
                 if r["path"]==focus:target=i
+        current=self.table.currentRow()
+        if target is None and current in self.visible and focus is None:
+            target=current
         self.table.setCurrentCell(target if target is not None else (self.visible[0] if self.visible else -1),3)
         self.table.blockSignals(False)
         self.details()
         self.count()
+        after=len(self.picked())
+        if args and after>=before+5 and hasattr(self,"status"):
+            self.status.setText(f"Bộ lọc đã mở rộng lựa chọn từ {before} lên {after} bài. Kiểm tra trước khi chạy.")
         self.thumbs.start(60)
 
     def current(self):
@@ -1076,8 +1311,10 @@ class Manager(ProjectActions,QMainWindow):
         self.expand.setEnabled(bool(r and r["valid"]))
         self.edit_btn.setEnabled(self.expand.isEnabled())
         self.feedback_btn.setEnabled(self.expand.isEnabled())
+        self.edit_btn.setToolTip("Sửa bài hiện tại trên máy")
+        self.feedback_btn.setToolTip("Góp ý cho AI viết lại bài hiện tại")
         self.import_btn.setEnabled(bool(r))
-        self.preview_title.setText("Xem trước bài viết" if r and r["valid"] else "Thông tin sản phẩm")
+        self.preview_title.setText("Xem trước" if r and r["valid"] else "Sản phẩm")
         if self.calendar:return
         pending=self.pending_current()
         self.expand.setText("Nhập thông tin" if pending else "Mở rộng")
@@ -1099,8 +1336,19 @@ class Manager(ProjectActions,QMainWindow):
         try:
             p=read(r["path"])
             data=""
-            if r["valid"]:
-                article,panel=render_preview(r["path"],price_override=r["price"],qt=True)
+            from auto_upload.automation import pending_preview
+            pending=pending_preview(r["path"],p) if not self.calendar else None
+            if pending:
+                self.expand.setEnabled(True)
+                self.preview_title.setText("Bản AI mới")
+                self.edit_btn.setEnabled(True)
+                self.edit_btn.setToolTip("Mở bản AI mới trong trình soạn thảo")
+                self.feedback_btn.setEnabled(False)
+                self.feedback_btn.setToolTip("Mở Chi tiết để góp ý theo lỗi ở bản AI mới.")
+                article,panel=render_preview(r["path"],pending,price_override=r["price"],qt=True)
+                data=article+"<hr>"+panel
+            elif r["valid"]:
+                article,panel=render_preview(r["path"],price_override=r["price"],qt=True,store=self.store)
                 data=article+"<hr>"+panel
             else:
                 picture=photo_path(r["path"],p)
@@ -1108,14 +1356,24 @@ class Manager(ProjectActions,QMainWindow):
                     data=f'<p align="center"><img src="{picture.as_uri()}" width="142"></p>'
                 desc=escape(str(p.get("Mô tả sản phẩm") or "")).replace("\n","<br>")
                 data+=f'<h1>{escape(r["name"])}</h1><small>SKU {escape(r["sku"])}</small><p>{desc}</p>'
-            web=STATUS.get(r["remote"],"Chưa đồng bộ")
-            head=f'<b>STT {r["stt"] or "—"}</b> &nbsp; · &nbsp; {escape(r["state"])} &nbsp; · &nbsp; SEO nội bộ <b>{r["score"]}</b> &nbsp; · &nbsp; Web {web}'
-            if r.get("words") is not None:
-                color="#b42318" if not MIN_WORDS<=r["words"]<=MAX_WORDS else "#087553"
-                head+=f' &nbsp; · &nbsp; <b style="color:{color}">{r["words"]:,} từ</b>'
+            web=STATUS.get(r["remote"],"Chưa đồng bộ") if not r["duplicate"] and r["sku"] else "Cần đối chiếu SKU"
+            state=self.ai_activity.get(r["path"],("Cần kiểm tra" if pending else r["state"],""))[0]
+            report=audit(p,pending["content"]) if pending else None
+            score=f'{sum(value is True for value in report["checks"].values())}/19' if report else r["score"]
+            head=f'<b>STT {r["stt"] or "—"}</b> &nbsp; · &nbsp; {escape(state)} &nbsp; · &nbsp; SEO nội bộ <b>{score}</b> &nbsp; · &nbsp; Web {web}'
+            words=report["main_words"] if report else r.get("words")
+            if words is not None:
+                color="#b42318" if not MIN_WORDS<=words<=MAX_WORDS else "#087553"
+                head+=f' &nbsp; · &nbsp; <b style="color:{color}">{words:,} từ</b>'
             if self.calendar and r["pid"]:
                 head+=f'<p>#{r["pid"]} · {escape(str(r["web_name"] or r["name"]))}</p>'
-            for note in (r["reason"] if not r["ok"] else "",r["flags"],r["web_error" if self.calendar else "error"]):
+            if pending:
+                blocks=pending.get("editorial_blocks",[])
+                labels={"verify":"Chờ đối chiếu với dữ liệu gốc"}
+                reason=" · ".join(labels.get(item,item) for item in blocks)
+            else:
+                reason=r["reason"] if not r["ok"] else ""
+            for note in (reason,r["flags"],r["web_error" if self.calendar else "error"]):
                 if note:head+=f'<p style="color:#a54720">{escape(str(note))}</p>'
             self.info.setHtml("<body>"+head+"<hr>"+data+"</body>")
             self.info.verticalScrollBar().setValue(0)
@@ -1137,15 +1395,18 @@ class Manager(ProjectActions,QMainWindow):
         picked=self.picked()
         total=len(picked)
         hidden=len(self.selected)-total
+        self.keep_visible.setVisible(hidden>0)
         if self.calendar:
             self.planner.update_rows(picked)
-            for b,title in [(self.draft_button,"Lưu bản nháp"),(self.public_button,"Đăng công khai")]:
-                b.setText(f"{title} ({total})" if total else title)
+            self.draft_button.setText(f"Lưu bản nháp ({total})" if total else "Lưu bản nháp")
         else:
             _,approve,write=self.local_buttons
             pending=sum(not r["valid"] for r in self.picked())
             ready=bool(total) and not pending
-            auto_pending=len(auto_write_rows(self.items,self.group))
+            queued=sum(r["path"] in self.ai_activity for r in self.items if not self.group or r["group"]==self.group)
+            self.queue_button.setText(f"Hàng đợi AI ({queued})" if queued else "Hàng đợi AI")
+            self.queue_button.setEnabled(self.job is None)
+            auto_pending=len(auto_write_rows([r for r in self.items if r["path"] not in self.ai_activity],self.group))
             role(approve,"primary" if ready else "approve")
             role(write,"primary" if pending else "")
             role(self.auto_button,"primary" if not total else "")
@@ -1208,16 +1469,114 @@ class Manager(ProjectActions,QMainWindow):
                 self.status.setText("Không tìm thấy ảnh có tên khớp duy nhất với SKU.")
                 return
             if not confirm_rows(self,"Ghép ảnh theo SKU",["SKU","Sản phẩm","Ảnh tìm thấy"],previews,"Lưu ảnh thay thế"):return
+            if not self.protect(rows,photos=True):return
             failed=[]
             for row in rows:
                 file=photos.get(row["sku"])
                 if file:
                     try:prepare_photo(row["path"],file)
                     except (OSError,ValueError):failed.append(row["sku"])
-            self.details()
+            self.reload()
             self.status.setText(f"Đã lưu {len(photos)-len(failed)} ảnh"+(f" · Lỗi: {', '.join(failed)}" if failed else ""))
         except OSError as exc:
             QMessageBox.warning(self,"Ghép ảnh",friendly(exc))
+
+    def fix_filtered(self):
+        from auto_upload.product_review import targets
+        code=self.filter.currentData()
+        if not code or not self.picked():
+            self.status.setText("Chọn bộ lọc Lỗi và tích các bài cần sửa.")
+            return
+        rows=[]
+        for r in self.picked():
+            if r["protected"] or r["remote"] or r["duplicate"] or not r["sku"]:continue
+            if not r["valid"]:
+                if r["error"]:rows.append(r)
+                continue
+            data=article_for(r["path"],read(r["path"]))
+            item=next((x for x in r["problems"] if x["code"]==code and targets(data["content"],x)[0]),None)
+            if item:rows.append(dict(r,edit_hash=digest(data),edit_issue=item))
+        if not rows:
+            self.status.setText("Không có đoạn sửa tự động phù hợp. Mở Chi tiết để kiểm tra.")
+            return
+        if QMessageBox.question(self,"Sửa theo bộ lọc",
+            f"{self.filter.currentText()} · {len(rows)}/{len(self.picked())} dòng. Bài lỗi chưa có nội dung sẽ viết lại. Dùng AI?",
+            QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
+            self.launch("Viết lại",rows)
+
+    def tag_library(self):
+        from auto_upload.content.enrichment import TagLibrary
+        dialog=QDialog(self)
+        dialog.setWindowTitle("Thư viện thẻ · Dự án hiện tại")
+        dialog.resize(780,520)
+        box=QVBoxLayout(dialog)
+        search=QLineEdit()
+        search.setPlaceholderText("Tìm theo tên thẻ hoặc slug…")
+        box.addWidget(search)
+        entries=sorted(TagLibrary(self.items).entries(),key=lambda t:(-t[1],t[0]))
+        table=QTableWidget(len(entries),3)
+        table.setHorizontalHeaderLabels(["Thẻ dùng chung","Số bài","Slug"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for i,entry in enumerate(entries):
+            for j,value in enumerate(entry):table.setItem(i,j,QTableWidgetItem(str(value)))
+        table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2,QHeaderView.Stretch)
+        def filter_tags(query):
+            for i,(name,_,slug) in enumerate(entries):
+                table.setRowHidden(i,folded(query) not in folded(name+" "+slug))
+        search.textChanged.connect(filter_tags)
+        box.addWidget(table)
+        box.addWidget(QLabel(f"{len(entries)} thẻ · Ưu tiên gợi ý thẻ có từ hai bài và khớp nguồn."))
+        dialog.exec()
+
+    def normalize_seo(self):
+        from auto_upload.content.seo_v8 import normalize
+        from auto_upload.ui.tools_dialogs import confirm_rows
+        if self.calendar or not self.free():return
+        pool=self.picked() or [self.rows[i] for i in sorted(self.visible)]
+        changes=[]
+        summary=[]
+        skipped=[]
+        for row in pool:
+            if not row.get("valid"):continue
+            path=row["path"]
+            try:
+                product=read(path)
+                old=article_for(path,product)
+                new=normalize(product,old)
+                if old==new:continue
+                info=new["seo_preflight"]
+                before=audit(product,old["content"])
+                def score(data):
+                    return sum(v is True for v in data["checks"].values())
+                summary.append((row["sku"],new["content"]["title"],f"{score(before)} → {score(info)}",
+                                info["main_words"],f"{info['headings_with_keyword']}/{info['heading_count']}",
+                                "Duyệt lại" if row.get("ok") else "Chờ duyệt"))
+                changes.append((row,digest(old),new))
+            except (ValueError,OSError,KeyError) as exc:
+                skipped.append(f"{row['sku']} · {exc}")
+        if skipped:
+            QMessageBox.information(self,f"Giữ nguyên {len(skipped)} bài","\n".join(skipped[:12]))
+        if not changes:
+            self.status.setText("Không có bài phù hợp cần thay đổi trong phạm vi này.")
+            return
+        if not confirm_rows(self,"Chuẩn hóa SEO · Chỉ lưu trên máy và cần duyệt lại",
+                            ["SKU","Tiêu đề mới","SEO /19","Từ","H3","Sau khi lưu"],summary,
+                            f"Sao lưu và sửa {len(changes)} bài"):return
+        if not self.protect([row for row,_,_ in changes]):return
+        failed=[]
+        for row,original,new in changes:
+            path=row["path"]
+            try:
+                product=read(path)
+                if digest(article_for(path,product))!=original:
+                    raise ValueError("Bài đã thay đổi trong lúc xem trước.")
+                save(path,product,new)
+            except (ValueError,OSError,KeyError) as exc:
+                failed.append(f"{row['sku']} · {exc}")
+        self.reload()
+        self.status.setText(f"Đã chuẩn hóa {len(changes)-len(failed)} bài trên máy · Cần duyệt lại.")
+        if failed:QMessageBox.warning(self,"Kiểm tra lại kết quả lưu","\n".join(failed[:12]))
 
     def rewrite_short(self):
         if self.calendar or not self.free():return
@@ -1229,7 +1588,7 @@ class Manager(ProjectActions,QMainWindow):
             return
         if QMessageBox.question(self,"Viết lại bài ngắn",
             f"Viết lại {len(rows)} bài ngoài 1.000–1.200 từ trong các dòng {'đã tích' if self.picked() else 'đang hiện'}? "
-            "Gemini sẽ dùng hạn mức API. Chỉ thay bản trên máy khi đạt 1.000–1.200 từ. Bản cũ được lưu riêng.",
+            "AI sẽ dùng hạn mức API. Chỉ thay bản trên máy khi đạt 1.000–1.200 từ. Bản cũ được lưu riêng.",
             QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
             self.launch("Viết lại",rows)
 
@@ -1240,7 +1599,7 @@ class Manager(ProjectActions,QMainWindow):
         if not rows:
             self.status.setText("Tích các bài có cảnh báo trùng SEO để viết lại.")
             return
-        if QMessageBox.question(self,"Viết lại bài trùng",f"Chạy Gemini cho {len(rows)} bài có cảnh báo trùng?",
+        if QMessageBox.question(self,"Viết lại bài trùng",f"Chạy AI cho {len(rows)} bài có cảnh báo trùng?",
                                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
             self.launch("Viết lại",rows)
 
@@ -1256,6 +1615,18 @@ class Manager(ProjectActions,QMainWindow):
         except (ValueError,OSError) as exc:
             QMessageBox.warning(self,"Thay ảnh",str(exc))
 
+    def product_detail(self):
+        if self.calendar or self.pending_current():return self.preview()
+        if not self.free() or not self.current():return
+        from auto_upload.ui.product_detail import ProductDetail
+        ids=[i for i in self.visible if not self.rows[i].get("pending")]
+        if self.table.currentRow() not in ids:return
+        try:
+            dialog=ProductDetail(self,[self.rows[i] for i in ids],ids.index(self.table.currentRow()))
+            dialog.exec()
+        except (OSError,KeyError,ValueError) as exc:
+            QMessageBox.warning(self,"Chi tiết sản phẩm",friendly(exc))
+
     def preview(self):
         pending=self.pending_current()
         if pending:
@@ -1263,10 +1634,12 @@ class Manager(ProjectActions,QMainWindow):
             return
         r=self.current()
         if not r:return
-        if not r["valid"]:
+        from auto_upload.automation import pending_preview
+        candidate=pending_preview(r["path"],read(r["path"]))
+        if not r["valid"] and not candidate:
             self.status.setText("Chưa có bài phù hợp. Hãy viết AI hoặc chọn bản đã lưu.")
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(export(r["path"],price_override=r["price"]))))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(export(r["path"],price_override=r["price"],store=self.store,ai=candidate))))
 
     def web(self):
         r=self.current()
@@ -1277,6 +1650,22 @@ class Manager(ProjectActions,QMainWindow):
     def import_version(self):
         r=self.current()
         if not self.free() or not r:return
+        folder=r["path"].parent/(r["path"].stem+"_versions")
+        versions=sorted(folder.glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True)
+        if versions:
+            from datetime import datetime
+            options={"Chọn tệp JSON khác…":None}
+            for file in versions:
+                try:
+                    data=read(file)
+                    options[f'{datetime.fromtimestamp(file.stat().st_mtime):%d/%m/%Y %H:%M} · {data["content"]["title"]} · {file.stem[:8]}']=file
+                except (KeyError,ValueError,OSError,TypeError):continue
+            label,ok=QInputDialog.getItem(self,"Khôi phục phiên bản","Bản hiện tại sẽ được lưu vào lịch sử.",list(options),int(len(options)>1),False)
+            if not ok:return
+            if options[label]:
+                try:self.save_version(r,read(options[label]))
+                except Exception as e:QMessageBox.warning(self,"Phiên bản",friendly(e))
+                return
         name,_=QFileDialog.getOpenFileName(self,"Chọn final.json hoặc bản AI",str(r["path"].parent),"JSON (*.json)")
         if not name:return
         try:self.save_version(r,read(Path(name)))
@@ -1285,6 +1674,7 @@ class Manager(ProjectActions,QMainWindow):
     def save_version(self,r,a):
         from auto_upload.content.gemini_content import validate
         if a.get("source")!=r["source"]:raise ValueError("Bản AI khác sản phẩm hoặc nguồn đã thay đổi.")
+        if digest(read(r["path"]))!=r["source"]:raise ValueError("Dữ liệu đã đổi. Hãy tải lại.")
         a["content"]=validate(json.dumps(a["content"]))
         path=r["path"]
         save(path,read(path),a)
@@ -1299,10 +1689,10 @@ class Manager(ProjectActions,QMainWindow):
             draft=article_for(row["path"],product)
             report=audit(product,draft["content"])
         except (OSError,ValueError,KeyError) as exc:
-            QMessageBox.warning(self,"Góp ý cho Gemini",friendly(exc))
+            QMessageBox.warning(self,"Góp ý cho AI",friendly(exc))
             return
         dialog=QDialog(self)
-        dialog.setWindowTitle(f'Góp ý cho Gemini · {row["sku"]}')
+        dialog.setWindowTitle(f'Góp ý cho AI · {row["sku"]}')
         dialog.resize(660,485)
         layout=QVBoxLayout(dialog)
         name=QLabel(row["name"])
@@ -1333,27 +1723,26 @@ class Manager(ProjectActions,QMainWindow):
             self.launch("Viết lại",[dict(row,review_feedback=feedback.toPlainText().strip())])
 
     def edit(self,r=None):
-        r=r or self.current()
-        if not self.free() or not r or not r["valid"]:return
-        a=read(sidecar(r["path"]))
-        dialog=QDialog(self)
-        dialog.setWindowTitle("Chỉnh bài trên máy · Không thay đổi bản trên web")
-        dialog.resize(860,680)
-        form=QFormLayout(dialog)
-        fields={}
-        for key,label in [("title","Tên"),("focus_keyword","Từ khóa"),("seo_title","Tiêu đề SEO"),
-                          ("slug","Đường dẫn"),("meta_description","Meta"),("short_description","Mô tả ngắn"),
-                          ("content_html","HTML")]:
-            fields[key]=(QPlainTextEdit if key=="content_html" else QLineEdit)(a["content"][key])
-            form.addRow(label,fields[key])
-        apply=QPushButton("Lưu phiên bản mới")
-        apply.clicked.connect(dialog.accept)
-        form.addRow(apply)
-        if dialog.exec():
-            for k,w in fields.items():a["content"][k]=w.toPlainText() if k=="content_html" else w.text()
-            a["key"]="edited-"+digest(a["content"])
-            try:self.save_version(r,a)
-            except Exception as e:QMessageBox.warning(self,"Lỗi dữ liệu",friendly(e))
+        if not isinstance(r,dict):
+            r=self.current()
+        if not self.free() or not r:return
+        from auto_upload.automation import pending_preview
+        from auto_upload.ui.article_editor import ArticleEditor
+        try:
+            product=read(r["path"])
+            candidate=pending_preview(r["path"],product)
+            if candidate is None and not r["valid"]:return
+            article=candidate or article_for(r["path"],product)
+            editor=ArticleEditor(article["content"],product,self)
+            if editor.exec()!=QDialog.Accepted:return
+            edited=dict(article,content=editor.value,key="edited-"+digest(editor.value))
+            for key in ("repair_body","previous","normalized_v8","rewrite_error","writing_task","write_seconds","repair_status"):
+                edited.pop(key,None)
+            if article["content"]["content_html"]!=edited["content"]["content_html"]:
+                edited["fact_check"]={key:value for key,value in article.get("fact_check",{}).items() if key=="source"}
+            self.save_version(r,edited)
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            QMessageBox.warning(self,"Lỗi dữ liệu",friendly(exc))
 
     def action(self,job,single=False):
         if not self.free():return
@@ -1362,7 +1751,7 @@ class Manager(ProjectActions,QMainWindow):
         if not rows:
             self.status.setText("Tích ô ở đầu dòng sản phẩm cần xử lý.")
             return
-        if any(not r["sku"] or r["duplicate"] for r in rows):
+        if job not in ("Đăng ngay","Hẹn giờ") and any(not r["sku"] or r["duplicate"] for r in rows):
             return QMessageBox.warning(self,job,"Bỏ chọn SKU trùng hoặc thiếu trước khi tiếp tục.")
         if job=="Viết AI":
             rows=[r for r in rows if not r["valid"]]
@@ -1380,45 +1769,34 @@ class Manager(ProjectActions,QMainWindow):
         if job=="Lưu nháp" and any(r["pid"] or not r["price"] for r in rows):
             return QMessageBox.warning(self,job,"Chỉ tạo nháp mới cho bài có giá và chưa có trên web. Với nháp cũ, dùng Cập nhật nháp.")
         if job=="Đăng ngay":
-            invalid=[r for r in rows if (r["pid"] and r["remote"]!="draft")
-                     or (not r["pid"] and (r["remote"] or not r["valid"] or not r["ok"] or not r["price"]))]
-            if invalid:
-                return QMessageBox.warning(self,"Chưa thể công khai",
-                    "Chọn nháp trên web hoặc bài mới đã duyệt và có giá. Kiểm tra SKU "
-                    +", ".join(r["sku"] for r in invalid[:6]))
-            drafts=sum(bool(r["pid"]) for r in rows)
-            text="\n".join(f'{("Nháp #"+str(r["pid"])) if r["pid"] else "Bài mới"} · {r["sku"]} · '
-                           f'{(r["web_name"] or r["name"]) if r["pid"] else r["name"]}' for r in rows)
-            box=QMessageBox(QMessageBox.Warning,"Xác nhận đăng công khai",
-                f"Đăng công khai ngay {len(rows)} sản phẩm trên {self.site}?\n"
-                f"{len(rows)-drafts} bài mới đã duyệt  ·  {drafts} bản nháp trên web\n"
-                "Khách truy cập sẽ thấy sản phẩm ngay. "
-                +("Nháp có sẵn dùng nội dung trên web, bỏ qua thay đổi trên máy. " if drafts else "")
-                +"\n\n"+"\n".join(text.splitlines()[:3])+("\nXem đầy đủ trong Chi tiết." if len(rows)>3 else ""),
-                QMessageBox.Yes|QMessageBox.No,self)
-            box.setTextFormat(Qt.PlainText)
-            box.button(QMessageBox.Yes).setText("Đăng công khai")
-            box.button(QMessageBox.No).setText("Quay lại")
-            box.setDetailedText(text)
-            box.setDefaultButton(QMessageBox.No)
-            if box.exec()==QMessageBox.Yes:self.launch(job,rows)
+            self.preflight(job,rows)
             return
         if job=="Hẹn giờ":
             if not self.planner.times:return
-            dialog=PlanDialog(rows,self.store.remote(),self,self.planner.times,end_time=None)
+            pairs=[(r,t) for r,t in zip(rows,self.planner.times,strict=True) if not blocker(r)]
+            if len(pairs)<len(rows):
+                if not pairs:
+                    QMessageBox.warning(self,job,"Chưa có bài đủ điều kiện. "+blocker(rows[0]))
+                    return
+                if QMessageBox.question(self,job,f"Bỏ qua {len(rows)-len(pairs)} bài chưa đủ điều kiện và giữ giờ đã chia cho {len(pairs)} bài còn lại?",
+                                        QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+            rows,times=map(list,zip(*pairs))
+            dialog=PlanDialog(rows,self.store.remote(),self,times,end_time=None)
             if not dialog.exec():return
-            rows=[dict(r,when=t) for r,t in zip(rows,dialog.times)]
+            self.preflight(job,[dict(r,when=t) for r,t in zip(rows,dialog.times)])
+            return
         elif job!="Đồng bộ":
             note={"Duyệt":"Xác nhận đã kiểm tra dữ liệu và nội dung, kể cả các cảnh báo.",
                   "Lưu nháp":"Tải ảnh và tạo nháp mới. Không ghi đè sản phẩm đã có.",
                   "Cập nhật nháp":"Thay nội dung, ảnh và giá của nháp trên web bằng bản trên máy.",
                   "Hủy lịch":"Đưa các bài đã hẹn về nháp trên máy chủ.",
                   "Viết lại":"Tạo bản AI mới thay bản trên máy. Bản cũ sẽ được lưu riêng.",
-                  "Viết AI":"Gửi dữ liệu sản phẩm cho Gemini, có thể tiêu tốn hạn mức."}[job]
+                  "Viết AI":"Gửi dữ liệu sản phẩm cho AI, có thể tiêu tốn hạn mức."}[job]
             scope=self.site if self.calendar else "Chỉ những dòng đã tích đang hiển thị"
             if QMessageBox.question(self,job,f"{scope}\n{job} · {len(rows)} sản phẩm\n{note}",
                                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         if job=="Duyệt":
+            if len(rows)>1 and not self.protect():return
             try:
                 for r in rows:self.store.approve(r["path"],article_for(r["path"],read(r["path"])))
             except Exception as exc:
@@ -1429,6 +1807,13 @@ class Manager(ProjectActions,QMainWindow):
             self.status.setText("Đã duyệt trên máy. Chưa gửi lên website.")
             return
         self.launch(job,rows)
+
+    def preflight(self,job,rows):
+        checked=[dict(r,operation=job,blocked=immediate_blocker(r)) for r in rows]
+        if all(r["blocked"] for r in checked):
+            QMessageBox.warning(self,job,checked[0]["blocked"])
+            return
+        self.launch("Đối chiếu",checked)
 
     def busy(self,on):
         self.pause.setVisible(on)
@@ -1448,7 +1833,7 @@ class Manager(ProjectActions,QMainWindow):
         if self.calendar or not self.free():return
         group=self.group
         self.reload()
-        rows=auto_write_rows(self.items,group)
+        rows=auto_write_rows([r for r in self.items if r["path"] not in self.ai_activity],group)
         if not rows:
             self.status.setText("Nhóm đang mở đã hết bài đủ điều kiện viết tự động.")
             return
@@ -1457,6 +1842,13 @@ class Manager(ProjectActions,QMainWindow):
         dialog=WritingDialog(self,scope,rows)
         if dialog.exec() and dialog.chosen:
             self.launch(AUTO_WRITE,dialog.chosen)
+
+    def restore_queue(self):
+        self.page(1)
+        self.select_group("")
+        self.query.clear()
+        self.filter.setCurrentIndex(0)
+        self.resume_writing()
 
     def resume_writing(self):
         if not self.free():return
@@ -1479,7 +1871,7 @@ class Manager(ProjectActions,QMainWindow):
 
     def launch(self,job,rows):
         if not self.free():return
-        if job not in ("Đồng bộ","Hủy lịch") and any(r.get("needs_identity") for r in rows):
+        if job not in ("Đồng bộ","Hủy lịch","Đối chiếu") and any(r.get("needs_identity") for r in rows):
             return QMessageBox.warning(self,job,"Xác nhận đúng sản phẩm trong Nhập dữ liệu trước khi tiếp tục.")
         if job!="Kết nối" and not job.startswith("Viết") and self.channels.items[self.channels.current]["mode"]!="woo":
             return QMessageBox.warning(self,job,"Chọn kênh WooCommerce trong Cài đặt.")
@@ -1490,6 +1882,7 @@ class Manager(ProjectActions,QMainWindow):
             return QMessageBox.warning(self,job,"Chọn một model chính.")
         fallback=",".join(model_order(primary,self.fallbacks.text())[1:])
         if job.startswith("Viết"):
+            if len(rows)>1 and not self.protect(rows):return
             if not self.writer_lock.tryLock(0):
                 self.status.setText("Một cửa sổ khác đang chạy hàng đợi viết AI.")
                 return
@@ -1504,7 +1897,13 @@ class Manager(ProjectActions,QMainWindow):
         self.busy(True)
         self.job.categories.connect(self.remember_categories)
         if job.startswith("Viết"):
-            self.gen_log.begin([r for r in rows if not r.get("repair_hash")],self.job.model)
+            if not self.calendar and self.gen_log.isHidden():self.toggle_log()
+            for row in rows:
+                waiting="Chờ sửa" if row.get("repair_hash") else "Chờ viết"
+                self.ai_activity[row["path"]]=(waiting,"Đã đưa vào hàng đợi.")
+            if not self.calendar:self.populate(self.current()["path"] if self.current() else None)
+            self.gen_log.begin([r for r in rows if not r.get("repair_hash")],self.job.model,
+                               repairs=sum(bool(r.get("repair_hash")) for r in rows))
             self.job.writing.connect(self.show_stage)
             self.job.writing.connect(self.gen_log.append)
         self.first_written=None
@@ -1512,11 +1911,32 @@ class Manager(ProjectActions,QMainWindow):
         self.job.finished.connect(self.finish)
         self.job.start()
 
+    def set_ai_state(self,pos,state,detail="",*,active=True):
+        row=self.rows[pos]
+        if active:self.ai_activity[row["path"]]=(state,detail)
+        else:self.ai_activity.pop(row["path"],None)
+        if not self.calendar:
+            cell=self.table.item(pos,8)
+            if cell:
+                cell.setText(state)
+                cell.setToolTip(detail or state)
+                self.row_snapshots.pop(pos,None)
+
     def show_stage(self,sku,stage,detail):
         if not self.job:return
+        names={"Hàng sửa":"Đang sửa","Thử lại":"Đang thử lại","Chờ model":"Chờ model",
+               "Viết nội dung":"Đang viết…","Biên tập":"Đang sửa","Đối chiếu dữ kiện":"Đang đối chiếu",
+               "Bù phần thiếu":"Đang sửa","Sửa bài":"Đang sửa"}
+        if stage in names or stage=="Kết quả sửa":
+            pos=next((i for i,row in enumerate(self.rows) if sku and row["sku"]==sku),None)
+            if pos is not None:
+                if stage=="Kết quả sửa":
+                    self.refresh_ai_result(pos,detail)
+                    if not self.calendar and self.filter.currentText()=="Đang xử lý AI":self.apply_filter()
+                else:
+                    self.set_ai_state(pos,names[stage],detail)
         if stage=="Hàng sửa":
             self.progress.setRange(0,0)
-            self.gen_log.summary.setText("Đã xong lượt viết · đang sửa các bài đã lưu")
         if self.progress.maximum()==0:
             self.status.setText(f"Sửa bài · {sku} · {stage} · {detail[:90]}")
             if stage=="Kết quả sửa":
@@ -1529,6 +1949,42 @@ class Manager(ProjectActions,QMainWindow):
     def remember_categories(self,entries):
         self.woo_categories=entries
 
+    def refresh_ai_result(self,pos,message):
+        row=self.rows[pos]
+        path=row["path"]
+        from auto_upload.automation import pending_preview
+        try:
+            product=read(path)
+            candidate=pending_preview(path,product)
+            if candidate:
+                report=audit(product,candidate["content"])
+                tone="Chờ sửa" if "chờ sửa" in message.casefold() else "Cần kiểm tra"
+                ticks=sum(value is True for value in report["checks"].values())
+                row.update(has_candidate=True,candidate_score=f'{ticks}/19\n{report["main_words"]:,} từ')
+                if not self.calendar:self.table.item(pos,5).setText(row["candidate_score"])
+                self.set_ai_state(pos,tone,message,active=tone=="Chờ sửa")
+                return tone
+            article=article_for(path,product)
+            report=audit(product,article["content"])
+        except (OSError,KeyError,TypeError,ValueError):
+            tone="Lỗi" if message.startswith("Lỗi") else "Cần kiểm tra"
+            row["error"]=message if tone=="Lỗi" else ""
+            row["state"]=tone
+            self.set_ai_state(pos,tone,message,active=False)
+            return tone
+        data=article["content"]
+        words=report["main_words"]
+        ok=MIN_WORDS<=words<=MAX_WORDS and self.store.approved().get(str(path))==digest(data)
+        tone=("Đã duyệt" if ok else "Cần kiểm tra" if data["requires_review"] or article.get("editorial_blocks")
+              else "Chờ duyệt")
+        waiting="chờ sửa" in message.casefold() and bool(article.get("repair_body"))
+        row.update(valid=True,state=tone,ok=ok,words=words,has_candidate=False,candidate_score=None,
+                   error="",score=f'{sum(v is True for v in report["checks"].values())}/19')
+        if not self.calendar:self.table.item(pos,5).setText(f'{row["score"]}\n{words:,} từ')
+        visible_tone="Chờ sửa" if waiting else tone
+        self.set_ai_state(pos,visible_tone,message,active=waiting)
+        return visible_tone
+
     def update_status(self,i,sku,msg):
         self.progress.setValue(i)
         if self.job and self.job.job=="Kết nối":self.channel_panel.connection.setText(msg)
@@ -1540,46 +1996,30 @@ class Manager(ProjectActions,QMainWindow):
         pos=next((j for j,r in enumerate(self.rows) if r["sku"]==sku),None)
         if pos is None:return
         row=self.rows[pos]
-        state="Đang viết…"
-        if msg.startswith("Chờ bổ sung"):
-            state="Chờ bổ sung"
-            row.update(state=state,error="",reason=msg)
-            self.gen_log.progress(sku,msg)
+        if msg=="Đang xử lý…":
+            self.set_ai_state(pos,"Đang viết…",msg)
         elif msg.startswith("Lỗi"):
             row["error"]=msg
-            state="Lỗi"
-        elif msg!="Đang xử lý…":
-            try:
-                path=row["path"]
-                product=read(path)
-                data=article_for(path,product)["content"]
-                report=audit(product,data)
-                row["words"]=report["main_words"]
-                checks=report["checks"]
-                ok=self.store.approved().get(str(path))==digest(data)
-                state="Đã duyệt" if ok else ("Cần kiểm tra" if data["requires_review"] else "Chờ duyệt")
-                row.update(valid=True,ok=ok,error="",state=state,
-                           score=f"{sum(v is True for v in checks.values())}/19")
-                self.table.item(pos,5).setText(row["score"])
-                self.gen_log.progress(sku,f'{msg} · SEO {row["score"]} · {state}')
-                if self.first_written is None:
-                    self.first_written=path
-                    if not self.calendar and self.stack.currentIndex()==1 and pos in self.visible:
-                        self.table.setCurrentCell(pos,3)
-            except (ValueError,KeyError,OSError) as exc:
-                row["error"]=friendly(exc)
-                state="Lỗi"
-                self.gen_log.progress(sku,"Lỗi · "+row["error"])
+            self.set_ai_state(pos,"Lỗi",msg,active=False)
+        elif msg.startswith("Chờ bổ sung"):
+            row.update(state="Chờ bổ sung",error="",reason=msg)
+            self.set_ai_state(pos,"Chờ bổ sung",msg,active=False)
+            self.gen_log.progress(sku,msg)
+        else:
+            state=self.refresh_ai_result(pos,msg)
+            self.gen_log.progress(sku,f"{msg} · {state}")
+            if self.first_written is None and (row["valid"] or row.get("has_candidate")):
+                self.first_written=row["path"]
+                if not self.calendar and self.stack.currentIndex()==1 and pos in self.visible:
+                    self.table.setCurrentCell(pos,3)
         if self.project and self.project["kind"] in ("folder","library"):
             entry=self.project_data["files"].get(row["photo_source"].get("file"))
             if entry is not None and msg!="Đang xử lý…":
                 entry["write_error"]=msg if msg.startswith("Chờ bổ sung") else row.get("error","")
                 self.sync_project()
         if not self.calendar:
-            cell=self.table.item(pos,6)
-            cell.setText(state)
-            cell.setToolTip(row["error"] or state)
-            self.count()
+            if self.filter.currentText()=="Đang xử lý AI":self.apply_filter()
+            else:self.count()
             if self.current() is row:self.details()
 
     def finish(self):
@@ -1590,16 +2030,20 @@ class Manager(ProjectActions,QMainWindow):
         if task.job.startswith("Viết"):
             self.writer_lock.unlock()
             self.gen_log.finish()
-            if task.repairs_total:
-                self.gen_log.summary.setText(f"{task.done-task.failures} đã xử lý · {task.failures} lỗi · xử lý hàng sửa {task.repairs_done}/{task.repairs_total}")
+
         self.job=None
         self.busy(False)
-        self.status.setText(f"{task.job} · {task.done}/{len(task.rows)} · {task.failures} lỗi   |   "+self.status.text())
-        task.deleteLater()
-        if self.first_written and not self.calendar and self.filter.currentText() in ("Chưa viết","Lỗi"):
-            self.filter.setCurrentIndex(0)
-            if self.stack.currentIndex()==1:self.apply_filter(focus=self.first_written)
+        if not task.job.startswith("Viết"):
+            self.status.setText(f"{task.job} · {len(task.completed_skus)} xong · {task.failures} lỗi · {len(task.rows)-task.done} chưa chạy   |   "+self.status.text())
+        else:
+            self.status.setText(f"{task.job} · {task.done}/{len(task.rows)} · {task.failures} lỗi   |   "+self.status.text())
         if task.job!="Kết nối":self.reload()
+        if task.job=="Đối chiếu" and not task.stop.is_set() and task.done==len(task.rows):
+            from auto_upload.ui.schedule_dialog import confirm_batch
+            if task.site==self.site:
+                ready=confirm_batch(self,task.rows,task.site)
+                if ready:self.launch(ready[0]["operation"],ready)
+        task.deleteLater()
         if self.stack.currentIndex()==2:self.page(3)
 
     def pause_work(self):
@@ -1619,6 +2063,7 @@ class Manager(ProjectActions,QMainWindow):
         if not self.free():
             event.ignore()
             return
+        self.remember_filters()
         self.settings.setValue("split",self.split.saveState())
         self.settings.setValue("logSplit",self.left.saveState())
         self.store.close()

@@ -55,9 +55,9 @@ def compose(public, focus, meta, facts, examples, unsafe):
     headings = [f"{focus} có vừa chỗ trống trên kệ?",
                 "Thân nhựa PP và nắp PE chịu nhiệt khác nhau thế nào?",
                 f"Đựng gì trong {focus}?",
-                "Chia nguyên liệu trước khi nấu",
+                f"Chia nguyên liệu với {focus} trước khi nấu",
                 f"Cách dùng và cất {focus}",
-                "Chọn dung tích theo phần ăn hay theo gói hàng?"]
+                f"{focus} phù hợp với khẩu phần nào?"]
     paragraphs = [
         [f"{focus} có kích thước {a} × {b} mm và cao {h} mm. "
          "Trước khi chọn chỗ đặt, bạn hãy đo phần kệ thực sự còn trống. "

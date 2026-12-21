@@ -23,14 +23,16 @@ class WritingDialog(QDialog):
         label(scope,"sectionTitle")
         label("Viết theo thứ tự nhóm. Tự kiểm tra nguồn, bổ sung độ dài và SEO trước khi lưu. Sửa câu chữ sau lượt viết. Tối đa 120 giây xử lý mỗi bài. Không phụ thuộc ô tìm kiếm hoặc dấu tích.")
         from auto_upload.job_queue import outside_range
-        self.groups={id(r):("length" if outside_range(r) else "failed" if r["error"] else "missing") for r in rows}
+        self.groups={id(r):("length" if outside_range(r) else "failed" if r["error"] else "quality" if r.get("needs_repair") else "missing") for r in rows}
         errors=list(self.groups.values()).count("failed")
         lengths=list(self.groups.values()).count("length")
-        missing=len(rows)-errors-lengths
+        quality=list(self.groups.values()).count("quality")
+        self.quality=QCheckBox(f"Sửa bài chưa đạt SEO hoặc cần kiểm chứng ({quality})")
+        missing=len(rows)-errors-lengths-quality
         self.length=QCheckBox(f"Biên tập bài ngoài 1.000–1.200 từ ({lengths})")
         self.missing=QCheckBox(f"Chưa có nội dung ({missing})")
         self.failed=QCheckBox(f"Thử lại bài lỗi ({errors})")
-        for box,count in [(self.missing,missing),(self.failed,errors),(self.length,lengths)]:
+        for box,count in [(self.missing,missing),(self.failed,errors),(self.length,lengths),(self.quality,quality)]:
             box.setChecked(bool(count))
             box.setEnabled(bool(count))
             layout.addWidget(box)
@@ -69,7 +71,7 @@ class WritingDialog(QDialog):
         self.submit.setObjectName("primary")
         self.submit.clicked.connect(self.accept)
         footer.addWidget(self.submit)
-        for sig in (self.missing.toggled,self.length.toggled,self.failed.toggled,self.limit.valueChanged,
+        for sig in (self.quality.toggled,self.missing.toggled,self.length.toggled,self.failed.toggled,self.limit.valueChanged,
                     self.repairs.currentIndexChanged,self.backup.toggled):
             sig.connect(self.refresh)
         self.refresh()

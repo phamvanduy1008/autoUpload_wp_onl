@@ -1,4 +1,5 @@
 """Local editing and bounded, independently verified additions to a Fast draft."""
+from itertools import combinations
 import re
 
 from pydantic import BaseModel, Field
@@ -55,6 +56,66 @@ def polish(body, evidence):
                 break
 
 
+def repair_search(body, public, evidence, word_range):
+    """Repair missing search fields from catalogue facts and existing prose."""
+    from auto_upload.content.editorial_standard import safe_text, source_text
+    from auto_upload.content.seo_checks import plain
+
+    focus=body.focus_keyword.strip()
+    if not focus:
+        return
+    pattern=re.compile(r"(?<!\w)"+re.escape(plain(focus))+r"(?!\w)")
+    def contains(text):
+        return bool(pattern.search(plain(text)))
+
+    source=source_text(public)
+    def safe(field,text):
+        return not evidence.field_issues(field,text) and safe_text(text,source,evidence)
+
+    metadata={"meta_description":lambda text:140<=len(text)<=155,
+              "short_description":lambda text:20<=len(text.split())<=49}
+    missing=[field for field,valid in metadata.items()
+             if not (contains(getattr(body,field)) and valid(getattr(body,field)))]
+    if missing:
+        facts=[]
+        for label in ("Dung tích","Kích thước","Chất liệu"):
+            values=public["Thông số"].get(label,[])
+            if len(values)==1 and values[0].strip():
+                value=" ".join(values[0].split()).rstrip(".")
+                facts.append(f"{label} {value[:1].lower()+value[1:] if label=='Chất liệu' else value}")
+        if public["Nguồn gốc"]:
+            facts.append("Xuất xứ "+public["Nguồn gốc"].strip().rstrip("."))
+        candidates=[body.meta_description,body.short_description,body.introduction]
+        for count in range(len(facts),1,-1):
+            candidates.extend(". ".join((focus.rstrip("."),*group))+"." for group in combinations(facts,count))
+        for field in missing:
+            for text in candidates:
+                if metadata[field](text) and contains(text) and safe(field,text):
+                    setattr(body,field,text)
+                    break
+
+    needed=3-sum(any(map(contains,section.paragraphs)) for section in body.sections)
+    low,high=word_range
+    current=sum(words(p) for section in body.sections for p in section.paragraphs)
+    if needed<=0 or not low<=current<=high:
+        return
+    references=re.compile(r"(^|(?<=[.!?…])\s+)(?:sản phẩm(?: này)?|mẫu này)(?=\s+(?:có|là|được|dùng|gồm|còn)\b)"
+                          r"|(?<= của )(?:sản phẩm|mẫu này)\b(?!\s+(?:này\s+)?(?:khác|tương tự|cùng loại))(?: này)?\b",re.I)
+    for section in body.sections[::2]+body.sections[1::2]:
+        if any(map(contains,section.paragraphs)):
+            continue
+        for index,paragraph in enumerate(section.paragraphs):
+            updated=references.sub(lambda m:(m[1] or "")+focus,count=1,string=paragraph)
+            delta=words(updated)-words(paragraph)
+            if updated!=paragraph and current+delta<=high and safe("content_html",updated):
+                section.paragraphs[index]=updated
+                current+=delta
+                needed-=1
+                break
+        if needed==0:
+            break
+
+
 def quality(report,findings,issues):
     n=report["main_words"]
     low,high=report["word_range"]
@@ -73,7 +134,11 @@ Không lặp nội dung đã có, không thêm thông số, tính năng, công d
 Chỉ văn bản nguồn đầu tiên là căn cứ. Nếu thiếu căn cứ, trả ít đoạn hơn."""
     if strict:
         request+=" Chỉ đối chiếu các cột trong nguồn. Không suy ra hiệu năng, cấu tạo hay ứng dụng."
-    result=call([source,body.model_dump_json()],request,Supplement,"supplement")
+    import json
+    outline={"focus":body.focus_keyword,"sections":[
+        {"section":i,"heading":section.heading,"starts":[p[:160] for p in section.paragraphs]}
+        for i,section in enumerate(body.sections)]}
+    result=call([source,json.dumps(outline,ensure_ascii=False)],request,Supplement,"supplement")
     seen={" ".join(p.casefold().split()) for s in body.sections for p in s.paragraphs}
     candidates={}
     for item in result.paragraphs:
@@ -89,7 +154,6 @@ Chỉ văn bản nguồn đầu tiên là căn cứ. Nếu thiếu căn cứ, tr
         candidates[str(len(candidates))]=(item.section,text)
     if not candidates:
         return
-    import json
     verdict=call([source,json.dumps(candidates,ensure_ascii=False)],
                  "Kiểm chứng từng đoạn theo nguồn đầu tiên. Trả rejected là danh sách ID chuỗi của đoạn "
                  "lặp ý, sai mẫu hoặc có dù chỉ một khẳng định thiếu căn cứ. Chấp nhận câu hỏi và ví dụ "

@@ -1,4 +1,4 @@
-"""Compact live Gemini events. No prompts, API responses or credentials."""
+"""Live writing events with per-batch outcomes."""
 from time import monotonic
 
 from PySide6.QtCore import Qt, Signal, QTimer
@@ -47,13 +47,13 @@ class GenerationLog(QWidget):
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.started=None
-        self.pending=self.done=self.errors=self.waiting=0
+        self.pending=self.done=self.errors=self.waiting=self.review=self.repairing=0
 
     def history(self,records):
         self.table.setRowCount(0)
         self.summary.setText("Nhật ký dự án hiện tại")
         for at,sku,job,msg in reversed(records):
-            self.append(sku,"Lỗi" if msg.startswith("Lỗi") else "Chờ bổ sung" if msg.startswith("Chờ bổ sung") else "Đã lưu",msg,at)
+            self.append(sku,"Lỗi" if msg.startswith("Lỗi") else "Chờ bổ sung" if msg.startswith("Chờ bổ sung") else "Cần kiểm tra" if msg.startswith("Cần kiểm tra") else "Đã lưu",msg,at)
         if records:self.summary.setText("Kết quả gần đây  ·  Nhấp đúp để xem sản phẩm")
 
     def append(self,sku,stage,detail,stamp=None):
@@ -74,6 +74,10 @@ class GenerationLog(QWidget):
             t.setItem(0,j,cell)
         self.tick()
         if stage=="Kết quả sửa":
+            self.repairing=max(0,self.repairing-1)
+            if detail.startswith("Cần kiểm tra"):self.review+=1
+            elif not detail.startswith("Bỏ qua"):self.done+=1
+            self.summary.setText(self.outcome("đang chờ"))
             self.timer.stop()
             self.started=None
         t.scrollToTop()
@@ -87,32 +91,44 @@ class GenerationLog(QWidget):
         if self.started is not None and self.table.rowCount():
             self.table.item(0,4).setText(f"{monotonic()-self.started:.1f} s")
 
-    def begin(self,rows,model):
+    def begin(self,rows,model,repairs=0):
         self.pending=len(rows)
-        self.done=self.errors=self.waiting=0
-        self.summary.setText(f"{self.pending} đang chờ")
+        self.done=self.errors=self.waiting=self.review=0
+        self.repairing=repairs
+        self.summary.setText(self.outcome("đang chờ"))
         self.append("","Hàng đợi",f"{len(rows)} sản phẩm · {model}")
 
     def progress(self,sku,message):
         if message=="Đang xử lý…":
             self.started=monotonic()
             self.timer.start(500)
-            self.pending-=1
+            self.pending=max(0,self.pending-1)
             self.append(sku,"Chuẩn bị","Đọc dữ liệu và kiểm tra bài đã lưu")
         else:
             failed=message.startswith("Lỗi")
-            self.errors+=int(failed)
             waiting=message.startswith("Chờ bổ sung")
+            review=message.startswith("Cần kiểm tra")
+            repairing="chờ sửa" in message.casefold()
+            self.errors+=int(failed)
             self.waiting+=int(waiting)
-            self.done+=int(not failed and not waiting)
-            self.append(sku,"Lỗi" if failed else "Chờ bổ sung" if waiting else "Đã lưu",message)
+            self.review+=int(review)
+            self.repairing+=int(repairing)
+            self.done+=int(not (failed or waiting or review or repairing))
+            stage=("Lỗi" if failed else "Chờ bổ sung" if waiting else "Cần kiểm tra" if review
+                   else "Chờ sửa" if repairing else "Đã lưu")
+            self.append(sku,stage,message)
             self.timer.stop()
             self.started=None
-        self.summary.setText(f"{self.done} đã lưu   ·   {self.waiting} chờ bổ sung   ·   {self.errors} lỗi   ·   {self.pending} đang chờ")
+        self.summary.setText(self.outcome("đang chờ"))
+
+    def outcome(self,pending_label):
+        review=self.review+self.waiting
+        return (f"{self.done} đã lưu   ·   {self.repairing} chờ sửa   ·   "
+                f"{review} cần kiểm tra   ·   {self.errors} lỗi   ·   {self.pending} {pending_label}")
 
     def finish(self):
         self.timer.stop()
         self.started=None
-        self.summary.setText(f"{self.done} đã lưu   ·   {self.waiting} chờ bổ sung   ·   {self.errors} lỗi   ·   {self.pending} chưa chạy")
+        self.summary.setText(self.outcome("chưa chạy"))
         if self.pending:
             self.append("","Đã dừng",f"Còn {self.pending} sản phẩm chưa chạy")

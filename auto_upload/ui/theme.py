@@ -46,6 +46,21 @@ def role(widget,name):
         widget.update()
 
 
+STATUS={"unknown":"Cần đồng bộ","draft":"Bản nháp","future":"Đã hẹn","publish":"Đã đăng","pending":"Chờ web duyệt",
+        "private":"Riêng tư","trash":"Thùng rác"}
+
+
+def published(row):
+    return row.get("status")=="Đã đăng" and row.get("remote")=="publish"
+
+
+def set_status(cell,local,remote,detail=""):
+    web=STATUS.get(remote)
+    cell.setText(web or local)
+    cell.setData(Qt.UserRole+1,local if web and web!=local else None)
+    cell.setToolTip("\n".join(filter(None,["Web · "+(web or "Chưa đồng bộ"),"Trên máy · "+local,detail])))
+
+
 class StatusBadge(QStyledItemDelegate):
     """Paint visible states directly, without creating widgets for each SKU."""
     def paint(self,painter,option,index):
@@ -54,7 +69,9 @@ class StatusBadge(QStyledItemDelegate):
         tone=index.data(Qt.UserRole) or {
             "Chờ duyệt":"purple","Cần kiểm tra":"amber","Trùng SKU":"red",
             "Lỗi":"red","Đã duyệt":"green","Đã đăng":"green","Đã hẹn":"blue","Hoàn tất":"green",
-            "Đang viết…":"blue","Bản nháp":"cyan","Chưa viết":"neutral",
+            "Đang viết…":"blue","Đang đối chiếu":"blue","Đang sửa":"blue","Đang thử lại":"amber",
+            "Chờ viết":"neutral","Chờ model":"amber","Chờ tiếp tục":"amber","Chờ sửa":"purple",
+            "Chờ bổ sung":"amber","Bản nháp":"cyan","Chưa viết":"neutral",
         }.get(text,"cyan")
         opt=QStyleOptionViewItem(option)
         self.initStyleOption(opt,index)
@@ -70,12 +87,22 @@ class StatusBadge(QStyledItemDelegate):
         width=min(option.rect.width()-4,metrics.horizontalAdvance(text)+20)
         rect=QRect(0,0,width,24)
         rect.moveCenter(option.rect.center())
+        subtitle=index.data(Qt.UserRole+1)
+        if subtitle:
+            rect.moveTop(option.rect.top()+2)
+            rect.setHeight(21)
         ink,fill,edge=("muted","inset","border") if tone=="neutral" else (tone,tone+"Fill",tone+"Border")
         painter.setPen(QColor(palette[edge]))
         painter.setBrush(QColor(palette[fill]))
         painter.drawRoundedRect(rect,8,8)
         painter.setPen(QColor(palette[ink]))
         painter.drawText(rect,Qt.AlignCenter,metrics.elidedText(text,Qt.ElideRight,width-10))
+        if subtitle:
+            font.setPixelSize(11)
+            painter.setFont(font)
+            painter.setPen(QColor(palette["red" if subtitle=="Lỗi" else "muted"]))
+            caption=option.rect.adjusted(2,23,-2,0)
+            painter.drawText(caption,Qt.AlignCenter,QFontMetrics(font).elidedText(subtitle,Qt.ElideRight,caption.width()))
         painter.restore()
 
 
@@ -166,6 +193,10 @@ QGraphicsView {background:$inset;border:1px solid $border;border-radius:10px}
 QWidget#importCard {background:$surface;border:1px solid $border;border-radius:12px}
 QPushButton#importTab {padding:10px 18px;font-weight:600}
 QPushButton#importTab:checked {background:$blueFill;color:$blue;border:1px solid $blueBorder}
+QPushButton#editorToggle:checked {background:$blueFill;color:$blue;border:1px solid $blueBorder}
+QTabWidget#articleEditorTabs::pane {border:1px solid $border;border-radius:8px}
+QTabWidget#articleEditorTabs QTabBar::tab {padding:7px 18px;color:$muted;background:$inset;border:1px solid $border}
+QTabWidget#articleEditorTabs QTabBar::tab:selected {color:$blue;background:$blueFill;border-color:$blueBorder;font-weight:600}
 QLabel#emptyHint {color:$muted;background:$surface;border:1px dashed $blueBorder;border-radius:12px;font-size:16px}
 QTextBrowser#article {border:0;background:white;color:#26324b}
 QMenu {background:$surface;border:1px solid $border;padding:5px}

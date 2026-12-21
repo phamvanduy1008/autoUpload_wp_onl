@@ -43,6 +43,11 @@ Thumbs.db
 /batch-*.json
 /docs/images/
 
+# Local tests and generated review artifacts
+/tests/
+/reports/
+/docs/previews/
+
 # Rebuildable Windows bundle and tooling
 .build-tools/
 build/

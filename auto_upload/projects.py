@@ -244,7 +244,7 @@ class Projects:
                     entry["missing"]=not r["photo"].is_file()
             research=entry.get("research") if entry.get("report") else r["research"]
             entry.update(sku=r["sku"],written=r["valid"],approved=r["ok"],article=r["state"],
-                         seo=r["score"],research=research,web=r["remote"])
+                         seo=r["score"],research=research,web="" if r.get("duplicate") or r.get("needs_identity") or not r["sku"] else r["remote"])
         if project["kind"]!="pdf":
             from auto_upload.photo_store import number_files
             number_files(data)

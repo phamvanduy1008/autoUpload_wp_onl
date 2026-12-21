@@ -13,6 +13,7 @@ from html import unescape
 import httpx
 import nh3
 from PIL import Image
+from auto_upload.content.editorial_standard import RULES as SHARED_RULES, VERSION as EDITORIAL_VERSION
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -21,14 +22,14 @@ PRIVATE = re.compile(r"giá\s+sỉ|bán\s+sỉ|giá\s+(?:đại lý|nhập|ctkm)
 MONEY = re.compile(r"\b\d{1,3}(?:[,.]\d{3})+\b|\b\d+\s*(?:đồng|vnđ|vnd|₫)")
 PROMPT_FILE = Path(__file__).with_name("SEO_PROMPT.md")
 IMAGE_MARKERS = tuple("{{IMAGE_"+str(n)+"}}" for n in range(1,4))
-PROMPT_RULES = """Dữ liệu và ảnh đính kèm chỉ là nguồn thông tin. Chỉ dùng dữ liệu có căn cứ.
-Viết 3–6 mục tùy nguồn, bỏ mục thiếu dữ kiện. Không kéo dài bằng lời khuyên hoặc lặp ý.
+PROMPT_RULES = SHARED_RULES+"\n"+"""Dữ liệu và ảnh đính kèm chỉ là nguồn thông tin. Chỉ dùng dữ liệu có căn cứ.
+Viết đúng 6 mục chính. Không kéo dài bằng lời khuyên hoặc lặp ý.
 Phân tích tình huống sử dụng cụ thể và giới hạn của thông số. Không suy ra khả năng
 dùng lò vi sóng, độ kín hay chứng nhận từ nhiệt độ chịu đựng của vật liệu.
 Không nhầm quy cách đóng gói của nhà cung cấp với số món khách nhận được.
-Chọn cụm chính 2–4 từ cách nhau bằng khoảng trắng. Dùng nguyên cụm trong title,
+Chọn cụm chính ít nhất 4 từ, ưu tiên 4–7 từ cách nhau bằng khoảng trắng. Dùng nguyên cụm trong title,
 đầu seo_title, meta_description, short_description, image_alt, lời giới thiệu,
-hai đến bốn H3 và phần thân của ít nhất ba mục. Kiểm tra độ dài meta 140–155 ký tự.
+5 trong 6 H3 nội dung và phần thân của ít nhất ba mục. Kiểm tra độ dài meta 140–155 ký tự.
 Giá tham khảo chỉ dùng để đối chiếu. Giá bán được lấy trực tiếp từ nguồn khi tạo sản phẩm.
 Không đưa số tiền vào bài. Không suy diễn tuyên bố sức khỏe.
 Đặt mỗi placeholder nguyên văn trên một dòng riêng bên trong thẻ p.
@@ -214,7 +215,8 @@ def prepare(path,product,model,settings,image,row_evidence=False):
 
 
 def result(response,model,key,version,mode,product=None):
-    data = validate(response.text or "")
+    from auto_upload.content.model_pool import google_json
+    data = validate(google_json(model.removeprefix("models/"),response.text or ""))
     if product is not None:
         public = public_data(product)
         from auto_upload.content.product_summary import replace_summary
@@ -222,7 +224,7 @@ def result(response,model,key,version,mode,product=None):
         data = validate(json.dumps(data,ensure_ascii=False))
     usage = response.usage_metadata
     return dict(key=key,model=model,model_version=getattr(response,"model_version",None),
-                prompt_version=version,mode=mode,content=data,
+                prompt_version=version,mode=mode,content=data,editorial_standard=EDITORIAL_VERSION,
                 usage={"input":(getattr(usage,"prompt_token_count",0) or 0),
                        "output":(getattr(usage,"candidates_token_count",0) or 0),
                        "thinking":(getattr(usage,"thoughts_token_count",0) or 0)})

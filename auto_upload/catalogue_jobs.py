@@ -112,6 +112,11 @@ class Registry:
             "SELECT sku,pid,status,due FROM remote WHERE site=?",(self.site,))}
 
     def approve(self,path,article):
+        if article.get("editorial_blocks"):
+            raise ValueError("Chưa thể duyệt · "+", ".join(article["editorial_blocks"]))
+        if article.get("editorial_standard"):
+            issues=editorial_issues(read(path),article,path=path)
+            if issues:raise ValueError("Chưa thể duyệt · "+", ".join(issues))
         require_length(article["content"])
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO approvals VALUES(?,?,?)",
@@ -208,7 +213,7 @@ def article_for(path,product):
     return a
 
 
-def generate(path,product,model,client,rate,force,notify=None,fallback=None,distinct=False,feedback="",repairs=2,task_id=None):
+def generate(path,product,model,client,rate,force,notify=None,fallback=None,distinct=False,feedback="",repairs=2,task_id=None,library=None,previous_error=""):
     settings={}
     if repairs!=2:settings["repairs"]=max(0,min(2,int(repairs)))
     if distinct:
@@ -229,15 +234,31 @@ def generate(path,product,model,client,rate,force,notify=None,fallback=None,dist
     template=ensure(product,client,rate,model,fallback,notify)
     if template:
         settings["default"]=settings.get("default","")+instructions(template)
-    key,parts,_=prepare(path,product,model,settings,True)
+    if library:
+        suggestions=library.suggest(product)
+        if suggestions:
+            settings["default"]=settings.get("default","")+"\nƯu tiên thẻ dùng chung nếu đúng mẫu và đúng nguồn. "+json.dumps(suggestions,ensure_ascii=False)
+    from auto_upload.product_review import context
+    enriched,notes=context(path,product)
+    if previous_error:
+        from auto_upload.product_review import failure
+        last=failure(previous_error)
+        if last["code"].startswith("WORD_COUNT"):
+            notes+="\nLần viết trước · "+last["text"]+". "+last["action"]
+    settings["default"]=settings.get("default","")+notes
+    key,parts,_=prepare(path,enriched,model,settings,True)
+    if model.startswith("groq:"):
+        from auto_upload.content.groq_writer import VERSION
+        key=digest([key,VERSION])
     key=writer_key(key if repairs==2 else digest([key,settings["repairs"]]))
     cache=HOME/"cache"
     if reuse(path,product,cache,key,force):
         return "Đã dùng bài có sẵn"
     from auto_upload.content.batch_rate import BatchRate
     if isinstance(rate,BatchRate):
+        settings["defer_edits"]=bool(task_id and repairs)
         settings["repairs"]=0 if task_id else repairs
-    result=optimized(client,rate,model,key,parts,FAST_VERSION,product,"fast",settings,fallback,notify=notify)
+    result=optimized(client,rate,model,key,parts,FAST_VERSION,enriched,"fast",settings,fallback,notify=notify)
     if isinstance(rate,BatchRate):
         result["writing_task"]=task_id
         result["write_seconds"]=round(rate.spent(),3)
@@ -246,19 +267,18 @@ def generate(path,product,model,client,rate,force,notify=None,fallback=None,dist
         result["template"]={k:template[k] for k in ("prompt","version","model")}
     if feedback:
         result["review_feedback"]=feedback
-    problems=editorial_issues(product,result)
+    from auto_upload.automation import keep_preview
+    problems=editorial_issues(product,result,path=path)
     if problems:
-        # Never replace the last usable article or populate the finished cache.
-        result["source"]=digest(product)
-        report=result["seo_preflight"]=audit(product,result["content"])
-        write_record(HOME/"pending_editor"/(digest(str(path.resolve()))+".json"),result)
+        keep_preview(path,product,result,HOME/"pending_editor"/(digest(str(path.resolve()))+".json"))
+        report=result["seo_preflight"]
         score=sum(v is True for v in report["checks"].values())
-        return (f'Chờ bổ sung · {report["main_words"]} từ · SEO {score}/19 · '
-                +", ".join(problems[:3])+" · chưa thay bản trên máy"
-                +(" · "+result["rewrite_error"] if result.get("rewrite_error") else ""))
+        label="Đã viết · chờ sửa" if task_id and result.get("repair_body") else "Cần kiểm tra"
+        return f'{label} · {report["main_words"]} từ · SEO {score}/19 · '+", ".join(problems[:3])
     require_length(result["content"])
     if notify:notify("Đang lưu","Lưu nội dung và bản xem trước")
     save(path,product,result)
+    if library:library.add(result["content"]["keywords"])
     if not result.get("repair_body"):
         write_record(cache/(key+".json"),result)
     return f'Đã viết · {result["model"]} · {result["usage"]["total"]} token'
@@ -269,16 +289,23 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
     from auto_upload.content.optimized_writer import CallLog,fast_article,RULES
     path=row["path"]
     product=read(path)
-    original=article_for(path,product)
+    from auto_upload.automation import pending_file,file_hash
+    file=pending_file(path) if row.get("separate") else sidecar(path)
+    original=read(file)
+    if original.get("source")!=digest(product):return "Bỏ qua sửa · nguồn đã đổi"
     def current():
-        return (digest(read(path))==row["source"] and digest(read(sidecar(path)))==row["repair_hash"]
+        return (digest(read(path))==row["source"] and digest(read(file))==row["repair_hash"]
+                and (not row.get("separate") or original["previous"]==file_hash(sidecar(path)))
                 and store.approved().get(str(path))!=digest(original["content"]))
     if not current():return "Bỏ qua sửa · bài đã duyệt hoặc đã thay đổi"
     from auto_upload.content.template_prompt import instructions
     log=CallLog(fallback,notify)
+    log.route=original.get("model")
     try:
-        candidate=fast_article(client,rate,model,original["key"],None,FAST_VERSION,product,log,
-                               RULES+instructions(original.get("template")),row.get("repairs",2),saved=original["repair_body"],
+        from auto_upload.product_review import context
+        enriched,notes=context(path,product)
+        candidate=fast_article(client,rate,model,original["key"],None,FAST_VERSION,enriched,log,
+                               RULES+instructions(original.get("template"))+notes,row.get("repairs",2),saved=original["repair_body"],
                                notify=notify,distinct=row.get("distinct",False),
                                revision={"feedback":row["review_feedback"]} if row.get("review_feedback") else None)
     except Exception as exc:
@@ -291,11 +318,17 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
         return (-sum(len(v) for v in data.get("fact_check",{}).values()),
                 not data["content"]["requires_review"],sum(x is True for x in check["checks"].values()),
                 -len(data["attempts"][-1]["issues"]),-abs(check["main_words"]-1100))
-    keep=bool(candidate and not editorial_issues(product,candidate) and rank(candidate)>rank(original))
+    keep=bool(candidate and not editorial_issues(product,candidate,path=path) and
+              (original.get("editorial_blocks") or rank(candidate)>rank(original)))
     result=dict(original)
     if keep:
         for k in ("content","fact_check"):result[k]=candidate[k]
-    result.pop("repair_body",None)
+        if candidate.get("editorial_standard"):result["editorial_standard"]=candidate["editorial_standard"]
+        result.pop("rewrite_error",None)
+        result.pop("editorial_blocks",None)
+        result.pop("previous",None)
+    if not result.get("editorial_blocks"):
+        result.pop("repair_body",None)
     result["calls"]=original["calls"]+list(log)
     result["attempts"]=original["attempts"]+(candidate["attempts"] if candidate else [])
     result["usage"]={k:sum(x.get("usage",{}).get(k) or 0 for x in result["calls"])
@@ -303,7 +336,16 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
     result["repair_seconds"]=round(rate.spent()-row["spent"],3)
     result["repair_status"]=reason or ("improved" if keep else "kept")
     if not current():return "Bỏ qua sửa · bài đã duyệt hoặc đã thay đổi"
+    if result.get("editorial_blocks"):
+        if row.get("separate"):
+            from auto_upload.product_review import archive,record
+            archive(path,result)
+            write_record(file,result)
+            record(path,product,result,stage="Sửa chưa đạt")
+        else:save(path,product,result)
+        return "Cần kiểm tra · đã giữ bản xem trước · "+(reason or ", ".join(result["editorial_blocks"][:3]))
     save(path,product,result)
+    if reason and not keep:return "Cần kiểm tra · giữ bản đã lưu · "+reason
     if len(result["key"])==64 and all(c in "0123456789abcdef" for c in result["key"]):
         write_record(HOME/"cache"/(result["key"]+".json"),result)
     detail="Đã sửa" if keep else "Giữ bản đã lưu"
@@ -327,6 +369,29 @@ def publisher(url,user):
                      secret("woo-secret:"+url,"CATALOGUE_WOO_SECRET"),HOME/"wordpress.sqlite")
 
 
+def remote_signature(row):
+    return digest({k:row.get(k) for k in ("id","sku","name","status","date_gmt","date_modified_gmt",
+        "description","short_description","regular_price","price","sale_price","images")})
+
+
+def verify_product(row,price=None,signature=None):
+    from decimal import Decimal, InvalidOperation
+    if signature and signature!=remote_signature(row):
+        raise ValueError("Bản trên web vừa thay đổi. Kiểm tra lại trước khi gửi.")
+    if not any(img.get("id") or img.get("src") for img in row.get("images") or []):
+        raise ValueError("Thiếu ảnh sản phẩm trên web")
+    try:
+        regular=Decimal(str(row.get("regular_price")))
+        actual=Decimal(str(row.get("price",regular)))
+        if not all(n.is_finite() and n>0 for n in (regular,actual)):
+            raise ValueError("Giá trên web phải lớn hơn 0")
+        if price is not None and Decimal(str(price))!=regular:
+            raise ValueError(f"Lệch giá · máy {price} đ, web {regular} đ")
+    except InvalidOperation:
+        raise ValueError("Thiếu giá hợp lệ trên web") from None
+    require_length({"content_html":row.get("description")})
+
+
 class Shop:
     def __init__(self,pub,store):
         self.pub,self.store=pub,store
@@ -334,8 +399,11 @@ class Shop:
     def sync(self,sku):
         p=self.pub
         result=p.request("GET",p.route,params={"sku":sku,"status":"any","context":"edit",
-                         "per_page":10,"_fields":"id,sku,status,date_gmt,name,regular_price,images,permalink,description"})
+                         "per_page":10,"_fields":"id,sku,status,date_gmt,date_modified_gmt,name,regular_price,price,sale_price,images,permalink,description,short_description"})
         if len(result)!=1 or result[0]["sku"]!=sku:
+            with self.store.db:
+                self.store.db.execute("UPDATE remote SET status='unknown',due='' WHERE site=? AND sku=?",
+                                      (self.store.site,sku))
             raise ValueError("Không tìm thấy đúng một sản phẩm theo SKU. Kiểm tra trên web.")
         row=result[0]
         self.store.remember(row)
@@ -344,6 +412,11 @@ class Shop:
     def draft(self,path,product,replace=False,*,expected_content=None,expected_price=None):
         sku=product["Mã sản phẩm"]
         article=article_for(path,product)
+        if article.get("editorial_blocks"):
+            raise ValueError("Chưa thể gửi · "+", ".join(article["editorial_blocks"]))
+        if article.get("editorial_standard"):
+            issues=editorial_issues(product,article,path=path)
+            if issues:raise ValueError("Chưa thể gửi · "+", ".join(issues))
         override=self.store.prices().get(sku)
         photo=photo_path(path,product)
         product=dict(product)
@@ -373,8 +446,10 @@ class Shop:
         if expected_content and (digest(article["content"])!=expected_content or
                                  product["Giá quy đổi (VND)"]["Giá bán lẻ đề xuất"]!=expected_price):
             raise ValueError("Bài hoặc giá vừa thay đổi. Hãy kiểm tra lại.")
+        from auto_upload.content.enrichment import verified_links
+        links=verified_links(product,self.store,p)
         saved=p.publish(path,product,article["content"],status="draft",preview=False,update=replace,
-                        category_id=self.store.category_for(product),create_only=not replace)
+                        category_id=self.store.category_for(product),create_only=not replace,links=links)
         if saved.get("sku")!=sku or saved.get("status")!="draft":
             raise ValueError("Cần đối chiếu trạng thái trên web")
         self.store.remember(saved)
@@ -382,7 +457,7 @@ class Shop:
             return f'Nháp #{saved["id"]} · Cần kiểm tra Yoast'
         return f'Đã lưu nháp #{saved["id"]}'
 
-    def schedule(self,sku,pid,when,expected,previous_due=None):
+    def schedule(self,sku,pid,when,expected,previous_due=None,*,expected_price=None,signature=None):
         if expected not in ("draft","future") or (when is None and expected!="future"):
             raise ValueError("Chỉ đặt lịch cho bản nháp hoặc sửa lịch đã có")
         p=self.pub
@@ -391,7 +466,7 @@ class Shop:
         row=self.sync(sku)
         if row["id"]!=pid or row["status"]!=expected:
             raise ValueError("Trạng thái trên web đã thay đổi. Đã dừng để tránh ghi đè.")
-        if when:require_length({"content_html":row.get("description")})
+        if when:verify_product(row,expected_price,signature)
         if previous_due and from_server(row["date_gmt"])!=from_server(previous_due):
             raise ValueError("Giờ đăng đã thay đổi trên web. Đã đồng bộ, hãy kiểm tra lại.")
         route=f"wp/v2/product/{int(pid)}"
@@ -400,6 +475,10 @@ class Shop:
         if (before.get("type")!="product" or before["id"]!=pid or before["status"]!=expected
             or (expected=="future" and from_server(before["date_gmt"])<=now()+timedelta(minutes=1))):
             raise ValueError("Sản phẩm đã thay đổi hoặc quá sát giờ đăng.")
+        if expected=="future" and from_server(before["date_gmt"])!=from_server(row["date_gmt"]):
+            raise ValueError("Giờ đăng đã thay đổi trên web. Vui lòng đồng bộ lại.")
+        if row.get("date_modified_gmt") and before.get("modified_gmt") and from_server(row["date_modified_gmt"])!=from_server(before["modified_gmt"]):
+            raise ValueError("Nội dung trên web vừa thay đổi.")
         if when and when<now()+MIN_LEAD:
             raise ValueError("Không đủ thời gian đặt lịch. Hãy chọn giờ muộn hơn.")
         target="future" if when else "draft"
@@ -417,18 +496,20 @@ class Shop:
             raise ValueError("Máy chủ chưa xác nhận đúng lịch. Cần đồng bộ lại.")
         return "Đã hủy lịch, về nháp" if not when else "Web xác nhận "+when.strftime("%d/%m/%Y %H:%M")
 
-    def publish_now(self,sku,pid,*,expected_price=None):
+    def publish_now(self,sku,pid,*,expected_price=None,previous_due=None,signature=None):
         row=self.sync(sku)
-        if row["id"]!=pid or row["status"]!="draft":
-            raise ValueError("Chỉ xuất bản bản nháp đã đối chiếu.")
-        require_length({"content_html":row.get("description")})
-        from decimal import Decimal
-        if (not row.get("images") or not row.get("regular_price")
-                or Decimal(row["regular_price"])<=0
-                or (expected_price is not None and Decimal(row["regular_price"])!=Decimal(str(expected_price)))):
-            raise ValueError(f"Nháp #{pid} cần kiểm tra ảnh và giá trước khi đăng.")
+        expected="future" if previous_due else "draft"
+        if row["id"]!=pid or row["status"]!=expected:
+            raise ValueError("Trạng thái trên web đã thay đổi. Hãy đồng bộ lại.")
+        if previous_due and from_server(row["date_gmt"])!=from_server(previous_due):
+            raise ValueError("Giờ đăng đã thay đổi trên web. Hãy kiểm tra lại.")
+        verify_product(row,expected_price,signature)
         try:
-            self.pub.request("PUT",f"{self.pub.route}/{pid}",json={"status":"publish"})
+            if previous_due:
+                self.pub.request("POST",f"wp/v2/product/{int(pid)}",
+                                 json={"status":"publish","date_gmt":utc_string(now())})
+            else:
+                self.pub.request("PUT",f"{self.pub.route}/{pid}",json={"status":"publish"})
         except httpx.TransportError:
             # Never repeat an uncertain publication. Re-read the server state.
             pass
@@ -440,6 +521,8 @@ class Shop:
 
 def friendly(exc):
     from auto_upload.content.batch_rate import BudgetExpired
+    from auto_upload.ai_routes import AIError
+    if isinstance(exc,AIError):return str(exc)
     if isinstance(exc,BudgetExpired):return str(exc)
     if getattr(exc,"code",None)==503:
         if "high demand" in str(getattr(exc,"message","")).lower():

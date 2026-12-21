@@ -17,8 +17,8 @@ def auto_write_rows(items, group=""):
             for row in items
             if (not group or row["group"] == group)
             and not row.get("needs_identity") and row["sku"] and not row["duplicate"] and not row["ok"]
-            and not row.get("remote") and not row.get("protected")
-            and (not row["valid"] or row["error"] or outside_range(row))]
+            and not row.get("remote") and not row.get("protected") and not row.get("has_candidate")
+            and (not row["valid"] or row["error"] or outside_range(row) or row.get("needs_repair"))]
 
 
 class WritingQueue:
@@ -35,7 +35,7 @@ class WritingQueue:
         with self.db:
             for row in rows:
                 snapshot = {key: row[key] for key in ("sku", "source", "valid")}
-                for key in ("repairs","use_fallback"):
+                for key in ("repairs","use_fallback","edit_issue","edit_hash","pending_edit"):
                     if key in row:snapshot[key]=row[key]
                 if row.get("distinct"):
                     snapshot["distinct"] = True
@@ -75,14 +75,14 @@ class WritingQueue:
         with self.db:
             snapshot=json.loads(self.db.execute("SELECT snapshot FROM writing_queue WHERE id=?",
                                                (identifier,)).fetchone()[0])
-            snapshot.update(spent=spent,repair_hash=digest(article))
+            snapshot.update(spent=spent,repair_hash=digest(article),separate=bool(article.get("previous")))
             self.db.execute("UPDATE writing_queue SET snapshot=?,state='repair_pending' WHERE id=?",
                             (json.dumps(snapshot),identifier))
         return {**row,**snapshot,"path":row["path"]}
 
     def reconcile(self, site, items):
         """Retain history but retire jobs superseded by a verified local article."""
-        from auto_upload.automation import sidecar
+        from auto_upload.automation import pending_preview, read, sidecar
         current = {r["path"].resolve(): r for r in items if r["valid"]}
         retired = []
         for job, row, state in self.recoverable(site):
@@ -95,9 +95,19 @@ class WritingQueue:
                 continue
             if row.get("repair_hash"):
                 from auto_upload.automation import digest,read
-                if item["ok"] or digest(read(sidecar(row["path"])))!=row["repair_hash"]:
+                from auto_upload.automation import pending_preview
+                active=pending_preview(row["path"],read(row["path"])) if row.get("separate") else read(sidecar(row["path"]))
+                if (item["ok"] and not row.get("separate")) or digest(active)!=row["repair_hash"]:
                     retired.append((row["queue_id"],state))
                 continue
+            if state=="running":
+                pending=pending_preview(row["path"],read(row["path"]))
+                if pending and pending.get("writing_task")==row["queue_id"]:
+                    if pending.get("repair_body"):
+                        self.defer(row,pending,pending.get("write_seconds",0))
+                    else:
+                        self.transition(row["queue_id"],"needs_review","Đã khôi phục bản xem trước")
+                    continue
             if state=="running" and changed and not item["ok"]:
                 from auto_upload.automation import read
                 article=read(sidecar(row["path"]))

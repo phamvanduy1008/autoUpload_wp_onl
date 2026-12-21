@@ -131,11 +131,11 @@ class Publisher:
         def create():
             return self.request("POST",route,
                                 data={"slug":slug,"alt_text":alt,"title":title},
-                                files={"file":(slug+".png",data,"image/png")})
+                                files={"file":((slugify(title)[:90] or "san-pham")+"-"+slug[-10:]+".png",data,"image/png")})
         obj,_ = self.ensure(route,slug,{"slug":slug},create)
         return obj
 
-    def payload(self, product, ai, status, date):
+    def payload(self, product, ai, status, date,links=()):
         sku = product.get("Mã sản phẩm")
         if not sku:
             raise ValueError("Thiếu SKU")
@@ -149,7 +149,10 @@ class Publisher:
             check_public(origin)
         # Use source facts for identifiers and price. AI cannot override these fields.
         body = replace_summary(content["content_html"],public_data(product),"<p>"+IMAGE_MARKERS[0]+"</p>",styled=True)
-        body = append_contact_footer(body)
+        from auto_upload.content.seo_v8 import titled_body
+        body=titled_body(content["title"],body)
+        from auto_upload.content.enrichment import related_html
+        body = append_contact_footer(body+related_html(links))
         slug = content["slug"]
         # The post identity must remain stable after a product rename.
         if not self.woo:
@@ -190,24 +193,51 @@ class Publisher:
                 payload["date_gmt"] = scheduled.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         return payload,content
 
+    def product_tags(self,names,remote):
+        route="wc/v3/products/tags"
+        wanted={slugify(name):name for name in names}
+        if len(wanted)!=10 or "" in wanted:
+            raise ValueError("Cần đúng 10 thẻ sản phẩm có slug khác nhau")
+        found=self.request("GET",route,params={"slug":",".join(wanted),"per_page":100,"_fields":"id,slug"})
+        ids={item["slug"]:item["id"] for item in found}
+        for slug,name in wanted.items():
+            if slug not in ids:
+                item,_=self.ensure(route,slug,{"slug":slug},
+                    lambda:self.request("POST",route,json={"name":name,"slug":slug}))
+                if item.get("slug")!=slug:raise ValueError("Cần kiểm tra thẻ "+name)
+                ids[slug]=item["id"]
+        result={ids[s] for s in wanted}
+        if len(result)!=10:raise ValueError("Trùng ID thẻ sản phẩm")
+        result.update(item["id"] for item in (remote or {}).get("tags",[]))
+        return sorted(result)
+
     def verify_seo(self,saved,payload):
         expected = payload.get("meta_data")
-        if not expected:
+        tags={t["id"] for t in payload.get("tags",[])} if self.woo else set()
+        if not expected and not tags:
             return saved
         remote = self.request("GET",f"{self.route}/{saved['id']}",params={"context":"edit"})
+        if tags:
+            actual={item["id"] for item in remote.get("tags",[])}
+            if not tags.issubset(actual):
+                raise ValueError(f"Đã lưu #{saved['id']} nhưng thiếu {len(tags-actual)} thẻ. Đồng bộ và cập nhật nháp.")
+            saved["tag_count"]=len(actual)
+        if not expected:return saved
         values = {item["key"]:item["value"] for item in remote.get("meta_data",[])}
         missing = [item["key"] for item in expected if values.get(item["key"])!=item["value"]]
         saved["yoast_check"] = {"unverified":missing,"slug":remote.get("slug")}
         return saved
 
     def publish(self,path,product,ai,status="draft",date=None,update=False,preview=True,reviewed=False,
-                category_id=None,create_only=False):
-        payload,content = self.payload(product,ai,status,date)
+                category_id=None,create_only=False,links=()):
+        payload,content = self.payload(product,ai,status,date,links)
         if category_id and self.woo:
             payload["categories"]=[{"id":category_id}]
         if preview:
             return payload
         from auto_upload.content.seo_checks import require_length
+        if ai.get("editorial_blocks"):
+            raise ValueError("Chưa thể đăng · "+", ".join(ai["editorial_blocks"]))
         require_length(content)
         if status!="draft" and content["requires_review"] and not reviewed:
             raise ValueError("Bài viết cần được duyệt: "+content["review_reason"])
@@ -242,7 +272,9 @@ class Publisher:
             self.request("GET",prefix+f"categories/{category_id}",params={"_fields":"id"})
         elif category and not (remote and self.profile.get("existing_terms_only")):
             payload["categories"] = self.terms(prefix+"categories",[category])
-        if tags and not (remote and self.profile.get("existing_terms_only")):
+        if self.woo:
+            payload["tags"]=self.product_tags(tags,remote)
+        elif tags and not (remote and self.profile.get("existing_terms_only")):
             payload["tags"] = self.terms(prefix+"tags",tags)
         images = [self.media(image,content["image_alt"],content["image_title"]) for image in image_paths]
         if self.woo:

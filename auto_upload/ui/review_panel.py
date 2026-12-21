@@ -8,6 +8,7 @@ from auto_upload.automation import read,digest
 from auto_upload.catalogue_jobs import article_for,friendly
 from auto_upload.content.product_assets import photo_path
 from auto_upload.ui.article_preview import render_preview
+from auto_upload.ui.theme import STATUS,published
 
 
 class ReviewPanel(QWidget):
@@ -23,7 +24,7 @@ class ReviewPanel(QWidget):
         self.title.setObjectName("heading")
         top.addWidget(self.title,1)
         self.filter=QComboBox()
-        self.filter.addItems(["Chưa duyệt","Cần kiểm tra","SEO dưới 15","Đã duyệt"])
+        self.filter.addItems(["Chưa duyệt","Cần kiểm tra","SEO dưới 15","Đã duyệt","Đã đăng"])
         self.filter.currentIndexChanged.connect(lambda:self.refresh(reset=True))
         top.addWidget(self.filter)
         split=QSplitter()
@@ -41,7 +42,7 @@ class ReviewPanel(QWidget):
         self.buttons=[]
         for title,fn,key in [("Bài trước",lambda:self.move(-1),"Left"),("Bài tiếp",lambda:self.move(1),"Right"),
                              ("Sửa bài",lambda:manager.edit(self.current()),"Ctrl+E"),
-                             ("Góp ý cho Gemini",lambda:manager.review_feedback(self.current()),"Ctrl+G"),
+                             ("Góp ý cho AI",lambda:manager.review_feedback(self.current()),"Ctrl+G"),
                              ("Duyệt và tiếp tục",self.approve,"Ctrl+Return")]:
             if len(self.buttons)==2:actions.addStretch()
             b=QPushButton(title)
@@ -61,7 +62,7 @@ class ReviewPanel(QWidget):
         focus=self.current() if not reset else None
         mode=self.filter.currentIndex()
         self.rows=[r for r in self.manager.items if r["valid"] and
-                   (not r["ok"],r["state"]=="Cần kiểm tra",not r["ok"] and int(r["score"].split("/")[0])<15,r["ok"])[mode]]
+                   (not r["ok"],r["state"]=="Cần kiểm tra",not r["ok"] and int(r["score"].split("/")[0])<15,r["ok"],published(r))[mode]]
         self.index=next((i for i,r in enumerate(self.rows) if focus and r["path"]==focus["path"]),
                         min(self.index,len(self.rows)-1) if focus and self.rows else 0)
         self.move(0)
@@ -77,14 +78,14 @@ class ReviewPanel(QWidget):
             self.title.setText("Duyệt bài")
             self.article.setPlainText("Không còn bài trong bộ lọc này.")
             return
-        self.title.setText(f'Duyệt bài   {self.index+1}/{len(self.rows)}     ·     SKU {r["sku"]}     ·     SEO {r["score"]}')
+        self.title.setText(f'Duyệt bài   {self.index+1}/{len(self.rows)}     ·     SKU {r["sku"]}     ·     SEO {r["score"]}   ·   {STATUS.get(r["remote"],"Chưa đồng bộ")}')
         self.buttons[-1].setEnabled(not r["ok"] and bool(r["sku"]) and not r["duplicate"])
         try:
             path=r["path"]
             product=read(path)
             ai=article_for(path,product)
             self.shown=digest(ai["content"])
-            article,seo=render_preview(path,ai,price_override=r["price"],qt=True)
+            article,seo=render_preview(path,ai,price_override=r["price"],qt=True,store=self.manager.store)
             image=photo_path(path,product)
             figure=f'<p align="center"><img src="{image.as_uri()}" width="160"></p>' if image.is_file() else "Thiếu ảnh"
             description=escape(str(product.get("Mô tả sản phẩm") or "")).replace("\n","<br>")
@@ -92,7 +93,9 @@ class ReviewPanel(QWidget):
                                 f'<p>STT {r["stt"]} · {escape(str(product.get("Nguồn gốc SP") or ""))}</p>'
                                 f'<p>{description}</p>')
             self.article.setHtml(article)
-            self.seo.setHtml("".join(f'<p style="color:#ac451f">{escape(str(x))}</p>' for x in r["flags"])+seo)
+            from auto_upload.ui.quality import annotate
+            self.findings=annotate(self.article,product,ai["content"])
+            self.seo.setHtml("".join(f'<p style="color:#ac451f">{escape(str(x))}</p>' for x in self.findings+r["flags"])+seo)
         except Exception as exc:
             self.buttons[-1].setEnabled(False)
             self.article.setPlainText(friendly(exc))
@@ -100,7 +103,7 @@ class ReviewPanel(QWidget):
     def approve(self):
         if not self.manager.free() or not self.buttons[-1].isEnabled():return
         r=self.current()
-        if r["state"]=="Cần kiểm tra" or r["flags"]:
+        if r["state"]=="Cần kiểm tra" or r["flags"] or getattr(self,"findings",[]):
             if QMessageBox.question(self,"Còn cảnh báo",f'Đã đối chiếu các cảnh báo của SKU {r["sku"]} với catalogue?',
                                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         try:
@@ -111,7 +114,7 @@ class ReviewPanel(QWidget):
             self.manager.store.approve(path,ai)
             r.update(ok=True,state="Đã duyệt")
             if not r["remote"]:r["status"]="Đã duyệt"
-            self.manager.status.setText(f'Đã duyệt {r["sku"]} trên máy. Chưa đăng lên web.')
+            self.manager.status.setText(f'Đã duyệt {r["sku"]} trên máy. Trạng thái web giữ nguyên.')
         except Exception as exc:
             QMessageBox.warning(self,"Duyệt bài",friendly(exc))
             self.manager.reload()

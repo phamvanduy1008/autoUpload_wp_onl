@@ -51,9 +51,9 @@ Tên dự án hiện dưới **Catalogue Studio** ở mọi tab. Khi đổi dự
 - `auto_upload/` chứa mã chính, chia theo chức năng trong `pdf/`, `content/`, `ui/` và `publishing/`. Hai lệnh `python engine.py` và `python automation.py` vẫn chạy từ thư mục gốc.
 - `output/` lưu catalogue đã cắt. Giữ lại `automation_data/` để bảo toàn tiến độ và liên kết với website.
 - Các bản chạy thử trước đây được gom vào `automation_data/backups/legacy-samples-20261217.zip`. Khi cần khôi phục, giải nén vào một thư mục riêng. Bài Nakaya nằm trong `archive/old-runs/`, còn preview đèn LED nằm trong `build/layout-demo/` của bản sao lưu.
-- `tests/` chứa mã kiểm thử. `docs/examples/den-led.pdf` là đầu vào cho lần kiểm thử khi đóng gói EXE. Giữ cả hai trong dự án.
+- Bản làm việc có thể có `tests/` để kiểm thử trên máy phát triển. `docs/examples/den-led.pdf` là đầu vào mẫu khi kiểm thử bản EXE.
 - `tools/build_windows.ps1` tạo bộ chạy trong thư mục tạm riêng, kiểm tra khởi động và cắt PDF trước khi thay bản EXE. Lệnh build tự dọn thư mục tạm. Đóng ứng dụng trước khi build và giữ dữ liệu cá nhân ngoài `dist/`.
-- Chạy `python -m unittest discover -q` để kiểm thử. Hai công cụ so sánh `python -m tools.benchmark_fast` và `python -m tools.benchmark_gemini` có thể dùng hạn mức Gemini.
+- Nếu có thư mục `tests/` trên máy, chạy `python -m unittest discover -q` để kiểm thử. Hai công cụ so sánh `python -m tools.benchmark_fast` và `python -m tools.benchmark_gemini` có thể dùng hạn mức Gemini.
 
 ## Viết bài và tạo bản nháp
 
@@ -152,6 +152,6 @@ Python 3.11 trên Windows. Máy hiện tại đã có thư viện và PyMuPDF tr
 - python engine.py "catalogue.pdf" --mode retry
 - python engine.py "catalogue.pdf" --id 34 (ID nội bộ trong metadata, không phải STT)
 - python -m tools.verify "catalogue.pdf" kiểm tra PNG và đối chiếu hai ô trên PDF có lớp chữ theo cấu trúc mẫu.
-- python -m unittest -v tests.test_engine kiểm tra bảng giả lập, OCR, hai kích thước trang, đường kẻ hở, mất ảnh, thử lại lỗi, STT trùng và thiếu.
+- Khi có bộ test cục bộ, `python -m unittest -v tests.test_engine` kiểm tra bảng giả lập, OCR, hai kích thước trang, đường kẻ hở, mất ảnh, thử lại lỗi, STT trùng và thiếu.
 
 File mẫu KONBINI có 64 trang, 926 dòng gồm 925 STT và 1 ô trống ở trang 4. Bốn nhóm lần lượt có 34, 383, 240 và 269 dòng. Đã kiểm tra thông tin PNG và đối chiếu ô STT, SKU với metadata bằng PyMuPDF. Đây không phải kiểm tra thủ công nội dung mọi ảnh.

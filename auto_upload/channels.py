@@ -9,6 +9,9 @@ active = None
 KEYS = ("GEMINI_API_KEY","CATALOGUE_WP_PASSWORD","CATALOGUE_WOO_KEY","CATALOGUE_WOO_SECRET")
 
 
+AI_KEYS=("GEMINI_API_KEY","GROQ_API_KEY","OPENROUTER_API_KEY")
+
+
 def environment():
     return dict(name="Mặc định · .env",url=os.getenv("CATALOGUE_WP_URL","").rstrip("/"),
                 user=os.getenv("CATALOGUE_WP_USER",""),mode=os.getenv("CATALOGUE_WP_MODE","wp"),
@@ -33,7 +36,8 @@ class Channels:
         self.path=home/"channels.json"
         self.default=environment()
         data=json.loads(self.path.read_text("utf8")) if self.path.exists() else {}
-        self.items={"":self.default}
+        self.items={"":dict(self.default)}
+        self.items[""].update(data.get("default_ai",{}))
         for key,profile in data.get("channels",{}).items():
             if key and profile.get("id")==key:self.items[key]=profile
         self.current=data.get("active","")
@@ -44,7 +48,7 @@ class Channels:
         global active
         profile=self.items[key]
         if persist:
-            write_record(self.path,dict(active=key,channels={k:v for k,v in self.items.items() if k}))
+            write_record(self.path,dict(active=key,default_ai={k:self.items[""][k] for k in ("model","fallback","ai") if k in self.items[""]},channels={k:v for k,v in self.items.items() if k}))
         self.current=key
         active=profile
         return profile
@@ -65,18 +69,30 @@ class Channels:
             raise ValueError("Website đã có trong danh sách. Chọn kênh đó để sửa.")
         key=key or uuid.uuid4().hex
         profile["id"]=key
+        if old and "ai" in old:profile["ai"]=old["ai"]
+        elif "ai" in fields:profile["ai"]=fields["ai"]
         secrets={}
-        for name in KEYS:
+        for name in (*KEYS,*AI_KEYS[1:]):
             if profile["mode"]=="wp" and name.startswith("CATALOGUE_WOO"):continue
             value=values.get(name,"").strip()
-            if not value and old and (old["user"]==profile["user"] or name=="GEMINI_API_KEY"):
+            if not value and old and (old["user"]==profile["user"] or name in AI_KEYS):
                 value=vault.get_password(service,credential_id(old,name))
-            if not value and name!="GEMINI_API_KEY":raise ValueError("Thiếu "+name)
+            if not value and name not in AI_KEYS:raise ValueError("Thiếu "+name)
             if value:secrets[name]=value
+        return self._commit(key,profile,old,secrets,vault,service)
+
+    def save_ai(self,config,model,fallback,values,vault,service):
+        key=self.current
+        old=self.items[key]
+        profile=dict(old,ai=config,model=model,fallback=fallback)
+        secrets={k:v.strip() for k,v in values.items() if k in AI_KEYS and v.strip()}
+        return self._commit(key,profile,old,secrets,vault,service)
+
+    def _commit(self,key,profile,old,secrets,vault,service):
         original={}
         try:
             for name,value in secrets.items():
-                target=credential_id(profile,name)
+                target=credential_id(profile,name) if key else "desktop-default:"+name
                 previous=vault.get_password(service,target)
                 if previous==value:continue
                 original[target]=previous
