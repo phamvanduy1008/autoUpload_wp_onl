@@ -399,11 +399,31 @@ class ChannelPanel(QWidget):
         self.quota_hint=QLabel("Còn lại / giới hạn tại lần gọi gần nhất · Giờ Việt Nam. Groq không trả số dư token/ngày hoặc ngày hết gói Free.")
         self.quota_hint.setWordWrap(True)
         box.addWidget(self.quota_hint)
+        from PySide6.QtWidgets import QSpinBox,QDoubleSpinBox
+        budget=QHBoxLayout()
+        box.addLayout(budget)
+        budget.addWidget(QLabel("Ngưỡng mỗi bài · áp dụng trên máy"))
+        for key,field,unit in (("tokenCap",QSpinBox()," token"),("costCap",QDoubleSpinBox()," USD")):
+            if key=="costCap":
+                field.setDecimals(5)
+                field.setSingleStep(.001)
+            field.setRange(0,1000000)
+            field.setSpecialValueText("Không giới hạn"+unit)
+            field.setSuffix(unit)
+            value=self.manager.settings.value(key,0)
+            if isinstance(value,(int,float,str)):
+                try:field.setValue((float if key=="costCap" else int)(value or 0))
+                except (TypeError,ValueError,OverflowError):pass
+            setattr(self,key,field)
+            field.valueChanged.connect(lambda value,k=key:self.manager.settings.setValue(k,value))
+            budget.addWidget(field,1)
+        help_budget=QLabel("Tự lưu cho lượt sau. Ước tính đầu vào trước mỗi lần gọi, không đảm bảo hóa đơn. Khi bật USD, cần nhập đơn giá ở Báo cáo → Chất lượng và chi phí AI.")
+        help_budget.setWordWrap(True)
+        box.addWidget(help_budget)
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.refresh_quota)
         self.timer.start(10000)
         self.keys["groq"].editingFinished.connect(self.refresh_quota)
-        self.keys["groq"].textChanged.connect(self.refresh_quota)
         self.pages.currentChanged.connect(self.refresh_quota)
         actions=QHBoxLayout()
         actions.addStretch()
@@ -586,12 +606,17 @@ class ChannelPanel(QWidget):
         self.gem_backup.setEnabled(not free and self.backup.isChecked())
         try:
             labels=[self.route_label(route) for route in self.routes()]
-            self.plan.setText("Cấu hình trong biểu mẫu   ·   "+"   /   ".join(labels))
+            saved=self.saved_profile()
+            draft=self.draft()
+            changed=(draft["ai"]!=ai.settings(saved) or draft["model"]!=saved["model"]
+                     or draft["fallback"]!=saved["fallback"] or any(w.text().strip() for w in self.keys.values()))
+            prefix="Chưa lưu · Thứ tự sau khi lưu" if changed else "Thứ tự viết"
+            self.plan.setText(prefix+"   ·   "+"   →   ".join(labels))
         except ValueError as exc:self.plan.setText(str(exc))
         self.help.setText("Chỉ model miễn phí của OpenRouter với giá tối đa 0. Tạm khóa Gemini, tra cứu ảnh và Groq. Hết lượt thì dừng." if free else
             "Test AI gửi một câu ngắn. Groq và Gemini có thể tính phí theo tài khoản. Ảnh và tra cứu chỉ dùng Gemini. Groq và OpenRouter nhận văn bản.")
         self.update_use_buttons()
-        self.result.setText("Test AI kiểm tra kết nối. Sử dụng AI này lưu model của dòng đó làm lựa chọn chính.")
+        self.result.setText("Test AI chỉ kiểm tra dòng được chọn. “Sử dụng AI này” lưu cả cấu hình AI của kênh.")
 
     def check_ai(self,p):
         route=self.models[p].currentText().strip()

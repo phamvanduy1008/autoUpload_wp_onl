@@ -4,6 +4,33 @@ from PySide6.QtWidgets import (QCheckBox,QDialog,QHBoxLayout,QLabel,QPushButton,
                                QSpinBox,QVBoxLayout,QComboBox)
 
 
+def prioritize(parent,job):
+    from PySide6.QtWidgets import QListWidget,QAbstractItemView,QMessageBox
+    pending=[r for r in job.rows if r["sku"] not in job.started_skus and not r.get("repair_hash")
+             and r["sku"] not in job.skipped]
+    if not pending:
+        return QMessageBox.information(parent,"Hàng đợi","Không còn bài chờ viết.")
+    dialog=QDialog(parent)
+    dialog.setWindowTitle("Ưu tiên bài chờ viết")
+    dialog.resize(630,450)
+    layout=QVBoxLayout(dialog)
+    layout.addWidget(QLabel("Kéo bài lên trên để viết trước. Bài đã bắt đầu và lượt sửa giữ nguyên."))
+    items=QListWidget()
+    items.setDragDropMode(QAbstractItemView.InternalMove)
+    for row in sorted(pending,key=lambda r:job.priority.get(r["sku"],len(job.priority))):
+        items.addItem(f'{row["sku"]}   ·   {row.get("name","")}')
+        items.item(items.count()-1).setData(Qt.UserRole,row["sku"])
+    layout.addWidget(items)
+    save=QPushButton("Áp dụng cho lượt đang chạy")
+    save.setObjectName("primary")
+    save.clicked.connect(dialog.accept)
+    layout.addWidget(save)
+    job.finished.connect(dialog.reject)
+    if dialog.exec() and parent.job is job:
+        job.priority={items.item(i).data(Qt.UserRole):i for i in range(items.count())}
+    dialog.deleteLater()
+
+
 class WritingDialog(QDialog):
     def __init__(self,parent,scope,rows):
         super().__init__(parent)
@@ -59,6 +86,9 @@ class WritingDialog(QDialog):
         self.backup.setChecked(bool(parent.fallbacks.text().strip()))
         self.backup.setEnabled(self.backup.isChecked())
         layout.addWidget(self.backup)
+        self.review_after=QCheckBox("Mở danh sách chờ duyệt sau khi kiểm tra · không đăng web")
+        self.review_after.setChecked(True)
+        layout.addWidget(self.review_after)
         self.estimate=label("","summary")
         self.stats=[r for r in parent.items if r["valid"] and r["usage"].get("total")]
         footer=QHBoxLayout()

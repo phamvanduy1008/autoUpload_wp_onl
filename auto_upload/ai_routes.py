@@ -48,7 +48,7 @@ class AIError(Exception):
         super().__init__(message)
 
 
-async def complete(route,key,parts,prompt,schema,limit,free,transport=None):
+async def complete(route,key,parts,prompt,schema,limit,free,transport=None,emit=None):
     provider,_,name=route.partition(":")
     if provider not in URL or name not in (FREE_MODELS if provider=="openrouter" else MODELS):
         raise ValueError("Model API không hợp lệ.")
@@ -70,10 +70,27 @@ async def complete(route,key,parts,prompt,schema,limit,free,transport=None):
     else:
         payload.update(reasoning_effort="low",reasoning_format="hidden")
     async with httpx.AsyncClient(timeout=45,transport=transport,follow_redirects=False) as http:
-        r=await http.post(URL[provider],headers={"Authorization":"Bearer "+key},json=payload)
+        headers={"Authorization":"Bearer "+key}
+        if emit:
+            payload["stream"]=True
+            if provider=="openrouter":payload["stream_options"]={"include_usage":True}
+            async with http.stream("POST",URL[provider],headers=headers,json=payload) as r:
+                if r.is_success and "text/event-stream" in r.headers.get("content-type",""):
+                    body=await read_events(r,emit)
+                else:
+                    await r.aread()
+                    body=None
+            if r.status_code in (400,422) and "stream" in r.text.lower():
+                payload.pop("stream")
+                payload.pop("stream_options",None)
+                r=await http.post(URL[provider],headers=headers,json=payload)
+        else:
+            r=await http.post(URL[provider],headers=headers,json=payload)
+            body=None
     from auto_upload.quota import observe
-    try:body=r.json()
-    except ValueError:body={}
+    if body is None:
+        try:body=r.json()
+        except ValueError:body={}
     error=body.get("error") if isinstance(body,dict) else None
     code=r.status_code
     if r.is_success and error:
@@ -97,6 +114,29 @@ async def complete(route,key,parts,prompt,schema,limit,free,transport=None):
         thoughts_token_count=thinking,total_token_count=usage.get("total_tokens",0)))
 
 
+async def read_events(response,emit):
+    text=[]
+    usage={}
+    model=finish=None
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):continue
+        data=line[5:].strip()
+        if data=="[DONE]":break
+        if not data:continue
+        event=json.loads(data)
+        if event.get("error"):return event
+        model=event.get("model") or model
+        usage=event.get("usage") or (event.get("x_groq") or {}).get("usage") or usage
+        for choice in event.get("choices") or []:
+            fragment=(choice.get("delta") or {}).get("content")
+            if fragment:
+                text.append(fragment)
+                emit(fragment)
+            finish=choice.get("finish_reason") or finish
+    if finish!="stop":raise InvalidModelOutput("Luồng AI kết thúc chưa đầy đủ.")
+    return dict(model=model,usage=usage,choices=[dict(message=dict(content="".join(text)),finish_reason=finish)])
+
+
 class Writer:
     def __init__(self,primary,fallback):
         from auto_upload import channels,automation
@@ -115,14 +155,18 @@ class Writer:
             opts=types.HttpOptions(timeout=45000,retry_options=types.HttpRetryOptions(attempts=1))
             self.gemini=genai.Client(api_key=self.keys["gemini"],http_options=opts)
 
-    async def collect(self,route,parts,config,stream):
+    async def collect(self,route,parts,config,stream,emit=None):
         if route not in self.routes:raise ValueError("Model ngoài cấu hình.")
         if ":" in route:
             return [await complete(route,self.keys[route.partition(":")[0]],parts,
-                config.system_instruction,config.response_json_schema,config.max_output_tokens,self.free)]
+                config.system_instruction,config.response_json_schema,config.max_output_tokens,self.free,emit=emit)]
         kwargs=dict(model=route,contents=parts,config=config)
         if not stream:return [await self.gemini.aio.models.generate_content(**kwargs)]
-        return [chunk async for chunk in await self.gemini.aio.models.generate_content_stream(**kwargs)]
+        chunks=[]
+        async for chunk in await self.gemini.aio.models.generate_content_stream(**kwargs):
+            chunks.append(chunk)
+            if emit and chunk.text:emit(chunk.text)
+        return chunks
 
     async def aclose(self):
         if self.gemini:await self.gemini.aio.aclose()

@@ -67,6 +67,20 @@ def snapshot(rows):
             ("Token",sum((r.get("usage") or {}).get("total") or 0 for r in saved))]
 
 
+def model_summary(rows):
+    groups=defaultdict(list)
+    for row in rows:
+        if row.get("valid"):groups[row["model"]].append(row)
+    for model,items in sorted(groups.items()):
+        n=len(items)
+        scores=[int(r["score"].split("/")[0]) for r in items]
+        tokens=[r["usage"].get("total") for r in items if r.get("usage",{}).get("total")]
+        durations=[r["seconds"] for r in items if r["seconds"]>0]
+        average=lambda values:f"{sum(values)/len(values):,.1f}" if values else "—"
+        yield (model,n,average(scores),f"{sum(s>=15 for s in scores)}/{n}",
+               average(tokens),average(durations),sum(bool(r.get("seo_duplicates")) for r in items))
+
+
 def model_report(parent):
     dialog=QDialog(parent)
     dialog.setWindowTitle("Hiệu quả AI theo nhóm hàng")
@@ -74,6 +88,22 @@ def model_report(parent):
     layout=QVBoxLayout(dialog)
     cards=QHBoxLayout()
     layout.addLayout(cards)
+    results=list(model_summary(parent.items))
+    if results:
+        layout.addWidget(QLabel("Theo model của bản đã lưu · Token và thời gian gồm cả lượt sửa, nếu có"))
+        summary=QTableWidget(len(results),7)
+        summary.setHorizontalHeaderLabels(["Model","Số bài","SEO TB","Đạt ≥15","Token/bài","Giây/bài","Cảnh báo trùng"])
+        summary.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        summary.setColumnWidth(0,270)
+        summary.setColumnWidth(6,155)
+        summary.setMaximumHeight(175)
+        summary.verticalHeader().hide()
+        for i,values in enumerate(results):
+            for j,value in enumerate(values):
+                cell=QTableWidgetItem(str(value))
+                cell.setToolTip(str(value))
+                summary.setItem(i,j,cell)
+        layout.addWidget(summary)
     for label,value in snapshot(parent.items):
         widget=QLabel(f"{label}<br><b>{value:,}</b>")
         widget.setObjectName("summary")

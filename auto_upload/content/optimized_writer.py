@@ -157,6 +157,7 @@ def _request(client,model,parts,prompt,schema,stage,log,rate,level,notify):
         try:
             unary=":" in model or not overloaded and stage in ("fast","verify","patch","examples","template","supplement") and "flash-lite" in model.lower()
             if isinstance(rate,BatchRate):
+                if stage=="fast" and rate.preview:unary=False
                 entry["transport"]="unary" if unary else "stream"
                 chunks=rate.request(client,model,parts,config,stage,not unary)
             elif unary:

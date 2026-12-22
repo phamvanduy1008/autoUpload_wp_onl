@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QShortcut
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QTextBrowser,
                                QLabel,QPushButton,QComboBox,QMessageBox)
-from auto_upload.automation import read,digest
+from auto_upload.automation import read,digest,pending_preview
 from auto_upload.catalogue_jobs import article_for,friendly
 from auto_upload.content.product_assets import photo_path
 from auto_upload.ui.article_preview import render_preview
@@ -25,6 +25,7 @@ class ReviewPanel(QWidget):
         top.addWidget(self.title,1)
         self.filter=QComboBox()
         self.filter.addItems(["Chưa duyệt","Cần kiểm tra","SEO dưới 15","Đã duyệt","Đã đăng"])
+        self.filter.addItems(["Lượt viết gần nhất","Bản AI chờ sửa","Trùng nội dung"])
         self.filter.currentIndexChanged.connect(lambda:self.refresh(reset=True))
         top.addWidget(self.filter)
         split=QSplitter()
@@ -58,11 +59,22 @@ class ReviewPanel(QWidget):
     def current(self):
         return self.rows[self.index] if self.rows else None
 
+    def batch_key(self):
+        return "recentReview/"+digest([str(self.manager.index),self.manager.site])
+
     def refresh(self,reset=False):
         focus=self.current() if not reset else None
         mode=self.filter.currentIndex()
-        self.rows=[r for r in self.manager.items if r["valid"] and
-                   (not r["ok"],r["state"]=="Cần kiểm tra",not r["ok"] and int(r["score"].split("/")[0])<15,r["ok"],published(r))[mode]]
+        recent=self.manager.settings.value(self.batch_key(),[]) if mode==5 else []
+        recent=set(recent if isinstance(recent,list) else [recent])
+        def matches(r):
+            candidate=r.get("has_candidate")
+            if mode==6:return candidate
+            if mode==5:return str(r["path"]) in recent and (candidate or r["valid"] and not r["ok"])
+            if mode==7:return bool(r.get("seo_duplicates"))
+            if not r["valid"]:return False
+            return (not r["ok"],r["state"]=="Cần kiểm tra",not r["ok"] and int(r["score"].split("/")[0])<15,r["ok"],published(r))[mode]
+        self.rows=[r for r in self.manager.items if matches(r)]
         self.index=next((i for i,r in enumerate(self.rows) if focus and r["path"]==focus["path"]),
                         min(self.index,len(self.rows)-1) if focus and self.rows else 0)
         self.move(0)
@@ -83,7 +95,13 @@ class ReviewPanel(QWidget):
         try:
             path=r["path"]
             product=read(path)
-            ai=article_for(path,product)
+            candidate=pending_preview(path,product)
+            ai=candidate or article_for(path,product)
+            if candidate:
+                self.title.setText(f'Bản AI chờ sửa · {self.index+1}/{len(self.rows)} · SKU {r["sku"]} · {r.get("candidate_score","")}')
+                self.buttons[-1].setEnabled(False)
+                self.buttons[-2].setEnabled(False)
+            if ai.get("editorial_blocks"):self.buttons[-1].setEnabled(False)
             self.shown=digest(ai["content"])
             article,seo=render_preview(path,ai,price_override=r["price"],qt=True,store=self.manager.store)
             image=photo_path(path,product)
@@ -95,7 +113,9 @@ class ReviewPanel(QWidget):
             self.article.setHtml(article)
             from auto_upload.ui.quality import annotate
             self.findings=annotate(self.article,product,ai["content"])
-            self.seo.setHtml("".join(f'<p style="color:#ac451f">{escape(str(x))}</p>' for x in self.findings+r["flags"])+seo)
+            blocks=list(ai.get("editorial_blocks") or [])
+            if candidate:blocks.insert(0,"Bản mới cần sửa. Chọn Sửa bài và lưu phiên bản trước khi duyệt.")
+            self.seo.setHtml("".join(f'<p style="color:#ac451f">{escape(str(x))}</p>' for x in blocks+self.findings+r["flags"])+seo)
         except Exception as exc:
             self.buttons[-1].setEnabled(False)
             self.article.setPlainText(friendly(exc))
@@ -108,7 +128,9 @@ class ReviewPanel(QWidget):
                                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         try:
             path=r["path"]
-            ai=article_for(path,read(path))
+            product=read(path)
+            if pending_preview(path,product):raise ValueError("Đã có bản mới chờ sửa. Hãy xem lại.")
+            ai=article_for(path,product)
             if digest(ai["content"])!=self.shown:
                 raise ValueError("Bài đã thay đổi, hãy xem lại trước khi duyệt.")
             self.manager.store.approve(path,ai)

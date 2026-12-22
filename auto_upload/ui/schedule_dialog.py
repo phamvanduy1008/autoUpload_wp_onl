@@ -86,13 +86,12 @@ class SchedulePanel(QWidget):
         self.setObjectName("panel")
         layout=QVBoxLayout(self)
         layout.setContentsMargins(14,10,14,10)
-        layout.setSpacing(8)
+        layout.setSpacing(5)
         header=QHBoxLayout()
-        header.addWidget(label("Lập lịch xuất bản","sectionTitle"),1)
+        header.addWidget(label("Xuất bản · UTC+7","sectionTitle"),1)
         self.month=QPushButton("Lịch tháng")
         header.addWidget(self.month)
         layout.addLayout(header)
-        layout.addWidget(label("Giờ Việt Nam · UTC+7","headerSub"))
         tabs=QHBoxLayout()
         layout.addLayout(tabs)
         self.modes=QButtonGroup(self)
@@ -132,8 +131,9 @@ class SchedulePanel(QWidget):
         fields.setColumnStretch(0,1)
         fields.setColumnStretch(1,1)
         fields.setHorizontalSpacing(12)
-        fields.setVerticalSpacing(6)
-        layout.addWidget(label("Thiết lập ngày và giờ","fieldLabel"))
+        fields.setVerticalSpacing(3)
+        self.notice=label("","warning")
+        layout.addWidget(self.notice)
         layout.addLayout(fields)
         self.date=QDateEdit(QDate(now().date()+timedelta(days=1)))
         self.date.setMinimumDate(QDate(now().date()))
@@ -166,7 +166,6 @@ class SchedulePanel(QWidget):
         layout.addWidget(self.fit)
         self.summary=label("","summary")
         layout.addWidget(self.summary)
-        layout.addWidget(label("Lịch dự kiến","fieldLabel"))
         self.days=QTableWidget(0,3)
         self.days.setHorizontalHeaderLabels(["Ngày","Số bài","Giờ đăng"])
         self.days.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -182,8 +181,6 @@ class SchedulePanel(QWidget):
         self.days.setMinimumHeight(82)
         self.days.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
         layout.addWidget(self.days,1)
-        self.notice=label("","warning")
-        layout.addWidget(self.notice)
         self.days.setToolTip("Giờ Việt Nam · Có thể sửa từng giờ ở bước xem trước.")
         self.preview=QPushButton("Xem trước lịch")
         self.preview.setObjectName("primary")
@@ -207,7 +204,8 @@ class SchedulePanel(QWidget):
             detail=reason or publication_source(row)
             self.selection.addItem(f'{name}\n{row["sku"]}  ·  {detail}')
             item=self.selection.item(self.selection.count()-1)
-            item.setToolTip(f'{name} · {row["sku"]} · {detail}')
+            item.setData(Qt.UserRole,row.get("path"))
+            item.setToolTip(f'{name} · {row["sku"]} · {detail}\nBấm để xem trong bảng')
             if reason:item.setForeground(QColor(colors()["amber"]))
         self.quick_summary.setText(f"{self.count-invalid}/{self.count} bài sẵn sàng đối chiếu"
                                    if rows else "Chọn một hoặc nhiều bài trong bảng")
@@ -218,9 +216,11 @@ class SchedulePanel(QWidget):
         self.quick_note.setText(note)
         self.publish.setEnabled(bool(rows) and invalid<len(rows))
         self.publish.setText(f"Kiểm tra để đăng ({self.count-invalid})" if rows else "Đăng công khai ngay")
-        blocked=sum(bool(blocker(r)) for r in rows)
+        reasons=list(filter(None,map(blocker,rows)))
+        blocked=len(reasons)
         self.schedule_ready=len(rows)-blocked
-        self.notice.setText(f"{blocked}/{len(rows)} bài chưa thể hẹn. Xem trước để kiểm tra." if blocked else "")
+        self.notice.setText(f"{self.schedule_ready}/{len(rows)} bài có thể hẹn · " + " · ".join(dict.fromkeys(reasons)) if reasons else "")
+        self.notice.setToolTip("\n".join(dict.fromkeys(reasons)))
         self.notice.setVisible(bool(blocked))
         self.refresh()
 
@@ -267,7 +267,12 @@ class SchedulePanel(QWidget):
         self.preview.setEnabled(bool(self.schedule_ready))
         detail=(f"{days} ngày × {limit} bài = {capacity} bài" if self.count==capacity
                 else f"{self.count}/{capacity} bài  ·  Dùng {self.needed_days()}/{days} ngày")
-        self.summary.setText(f"{detail}  ·  Đến {times[-1]:%d/%m/%Y}")
+        if self.needed_days()==1:
+            hours=f"{times[0]:%H:%M}"
+            if len(times)>1:hours+=f" – {times[-1]:%H:%M}"
+            self.summary.setText(f"{len(times)} bài · {times[0]:%d/%m/%Y} · {hours}")
+        else:
+            self.summary.setText(f"{detail}  ·  Đến {times[-1]:%d/%m/%Y}")
         for offset in range(0,self.count,limit):
             group=times[offset:offset+limit]
             hours="  ·  ".join(t.strftime("%H:%M") for t in group)

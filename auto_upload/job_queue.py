@@ -76,6 +76,7 @@ class WritingQueue:
             snapshot=json.loads(self.db.execute("SELECT snapshot FROM writing_queue WHERE id=?",
                                                (identifier,)).fetchone()[0])
             snapshot.update(spent=spent,repair_hash=digest(article),separate=bool(article.get("previous")))
+            snapshot.update(used_tokens=row.get("used_tokens",0),used_cost=row.get("used_cost",0))
             self.db.execute("UPDATE writing_queue SET snapshot=?,state='repair_pending' WHERE id=?",
                             (json.dumps(snapshot),identifier))
         return {**row,**snapshot,"path":row["path"]}

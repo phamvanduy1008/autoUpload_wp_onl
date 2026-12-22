@@ -113,7 +113,7 @@ class ArticleEditor(QDialog):
         self.product=product
         self.value=None
         self.setWindowTitle("Soạn bài sản phẩm")
-        self.resize(1020,740)
+        self.resize(1020,min(740,self.screen().availableGeometry().height()-60))
         outer=QVBoxLayout(self)
         outer.setContentsMargins(18,14,18,14)
         outer.setSpacing(9)
@@ -176,6 +176,8 @@ class ArticleEditor(QDialog):
         self.seo={}
         self.meta_count=QLabel()
         self.meta_count.setObjectName("stats")
+        self.short_count=QLabel()
+        self.short_count.setObjectName("stats")
         for key,caption in self.fields:
             if key in ("meta_description","short_description"):
                 field=QTextEdit()
@@ -188,6 +190,10 @@ class ArticleEditor(QDialog):
             if key=="meta_description":
                 form.addRow("",self.meta_count)
                 field.textChanged.connect(self.update_meta)
+            elif key=="short_description":
+                form.addRow("",self.short_count)
+                field.textChanged.connect(self.update_meta)
+        self.seo["focus_keyword"].textChanged.connect(self.update_meta)
         self.tabs.addTab(seo,"SEO")
         self.update_meta()
 
@@ -196,8 +202,11 @@ class ArticleEditor(QDialog):
         hint.setObjectName("headerSub")
         outer.addWidget(hint)
         buttons=QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.recovery_label=QLabel()
+        outer.addWidget(self.recovery_label)
+        self.recovery_label.hide()
         buttons.button(QDialogButtonBox.Cancel).setText("Hủy")
-        save=buttons.addButton("Lưu phiên bản mới",QDialogButtonBox.AcceptRole)
+        save=buttons.addButton("Lưu phiên bản mới  ·  Ctrl+S",QDialogButtonBox.AcceptRole)
         save.setObjectName("primary")
         buttons.accepted.connect(self.submit)
         buttons.rejected.connect(self.reject)
@@ -210,6 +219,66 @@ class ArticleEditor(QDialog):
         self.update_count()
         self.sync_toolbar()
         self.editor.setFocus()
+
+    def enable_recovery(self,path):
+        from PySide6.QtCore import QTimer
+        self.recovery_path=path
+        self.recovery_owned=False
+        self.timer=QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(900)
+        self.timer.timeout.connect(self.backup)
+        self.draft_fields=dict(self.seo,title=self.title)
+        if path.is_file():
+            try:
+                data=json.loads(path.read_text(encoding="utf8"))
+                if not isinstance(data,dict) or not isinstance(data.get("body_changed"),bool) or not all(
+                        isinstance(data.get(k),str) for k in (*self.draft_fields,"body")):
+                    raise ValueError()
+            except (ValueError,OSError):
+                QMessageBox.warning(self,"Bản nháp","Không đọc được bản nháp. Đang mở phiên bản đã lưu.")
+                data=None
+            if data and QMessageBox.question(self,"Khôi phục bản nháp","Mở lại nội dung chưa lưu của bài này?",
+                    QMessageBox.Yes|QMessageBox.No,QMessageBox.Yes)==QMessageBox.Yes:
+                for key,field in self.draft_fields.items():
+                    if isinstance(field,QTextEdit):field.setPlainText(data[key])
+                    else:field.setText(data[key])
+                if data["body_changed"]:
+                    self.editor.setHtml(data["body"])
+                    self.editor.document().setModified(True)
+            else:
+                from uuid import uuid4
+                try:path.rename(path.with_suffix(f".{uuid4().hex}.bak"))
+                except OSError:
+                    self.recovery_label.setText("Không thể cất bản nháp cũ · Tự lưu tạm tắt")
+                    self.recovery_label.show()
+                    return
+        self.recovery_owned=True
+        self.recovery_label.show()
+        self.recovery_label.setText("Tự lưu nháp trên máy · Đóng cửa sổ để tiếp tục sau")
+        for field in (*self.draft_fields.values(),self.editor):
+            field.textChanged.connect(lambda *_:self.timer.start())
+        self.finished.connect(self.flush_backup)
+
+    def flush_backup(self,*_):
+        if self.timer.isActive():
+            self.timer.stop()
+            self.backup()
+
+    def backup(self):
+        from auto_upload.pdf.product_json import write_record
+        data={k:(w.toPlainText() if isinstance(w,QTextEdit) else w.text()) for k,w in self.draft_fields.items()}
+        data.update(body=self.editor.toHtml(),body_changed=self.editor.document().isModified())
+        try:
+            write_record(self.recovery_path,data)
+            self.recovery_label.setText("Đã lưu nháp trên máy · Ctrl+S để tạo phiên bản mới")
+        except OSError:
+            self.recovery_label.setText("Không thể tự lưu nháp · Hãy sao chép nội dung trước khi đóng")
+
+    def clear_recovery(self):
+        if not self.recovery_owned:return
+        try:self.recovery_path.unlink(missing_ok=True)
+        except OSError:pass
 
     @staticmethod
     def tool(layout,text,action,checkable=False):
@@ -272,7 +341,19 @@ class ArticleEditor(QDialog):
         self.count.setText(f"{words:,} từ thân bài   ·   {headings}/6 tiêu đề mục")
 
     def update_meta(self):
-        self.meta_count.setText(f'{len(self.seo["meta_description"].toPlainText().strip())} ký tự · Mục tiêu 140–155')
+        from auto_upload.content.seo_checks import plain
+        focus=plain(self.seo["focus_keyword"].text())
+        pattern=re.compile(r"(?<!\w)"+re.escape(focus)+r"(?!\w)")
+        for field,label,low,high,unit in (
+            ("meta_description",self.meta_count,140,155,"ký tự"),
+            ("short_description",self.short_count,20,49,"từ"),
+        ):
+            value=self.seo[field].toPlainText().strip()
+            size=len(value) if field=="meta_description" else len(value.split())
+            has_key=bool(focus and pattern.search(plain(value)))
+            status="Có cụm chính" if has_key else "Thiếu cụm chính"
+            mark="✓" if has_key and low<=size<=high else "!"
+            label.setText(f"{mark}  {size} {unit}  ·  Mục tiêu {low}–{high}  ·  {status}")
 
     def submit(self):
         content=dict(self.original,title=self.title.text().strip())

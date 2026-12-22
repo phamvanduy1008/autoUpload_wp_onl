@@ -113,7 +113,12 @@ QLabel { background: transparent; }
 QLabel#headerTitle { font-size: 23px; font-weight: 600; color: $text; }
 QLabel#headerSub { color: $muted; font-size: 12px; padding-top: 4px; }
 QLabel#brandMark { background: #4e66e8; color: white; border-radius: 12px; }
-QFrame#appHeader { background: $surface; border-bottom: 1px solid $border; }
+QWidget#navigation { background:$surface; border-right:1px solid $border; }
+QMenu {background:$surface; color:$text; padding:5px; border:1px solid $border;}
+QMenu::item {padding:7px 24px 7px 12px; border-radius:5px;}
+QMenu::item:selected {background:$selection;}
+QMenu::item:disabled {color:$disabledText;}
+QMenu::separator {height:1px; background:$border; margin:4px 8px;}
 QLabel#sectionTitle { font-size: 18px; font-weight: 600; color: $text; }
 QLabel#fieldLabel { font-size: 13px; font-weight: 600; color: $text; margin-top: 4px; }
 QLineEdit, QTextEdit, QDateTimeEdit, QSpinBox, QComboBox { background: $inset; color: $text; border: 1px solid $border; border-radius: 7px; padding: 9px 10px; selection-background-color: $selection; selection-color: $text; }
@@ -134,7 +139,10 @@ QPushButton#themeToggle { background: $purpleFill; color: $purple; border-color:
 QPushButton#themeToggle:hover { border-color: $purple; }
 QPushButton#workspaceTab { background: transparent; border: 1px solid transparent; color: $muted; font-size:14px;font-weight:500;padding:11px 14px;text-align:left }
 QPushButton#workspaceTab:hover {background:$surface;color:$text}
-QPushButton#workspaceTab:checked { background:$blueFill;color:$blue;border-color:$blueBorder;font-weight:600 }
+QPushButton#workspaceTab:checked { background:$blueFill;color:$blue;border-left:3px solid $blue;padding-left:12px;font-weight:600 }
+QPushButton#filterChip {background:transparent;padding:6px 9px;border-radius:6px;}
+QPushButton#filterChip:hover {background:$hover;color:$text;}
+QPushButton#filterChip:checked {background:$blueFill;border-color:$blueBorder;color:$blue;font-weight:600;}
 QScrollArea { background: transparent; border: none; }
 QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }
 QScrollBar::handle:vertical { background: $border; border-radius: 3px; min-height: 28px; }
@@ -171,7 +179,7 @@ QLabel#warning {color:$amber;background:$amberFill;border:1px solid $amberBorder
 QLabel#chosen {color:$blue;background:$blueFill;border:1px solid $blueBorder;font-weight:600;padding:7px 12px;border-radius:7px}
 QLabel#sectionTitle,QLabel#logTitle {border-left:4px solid $blue;padding-left:9px;font-weight:600}
 QLabel#logTitle {font-size:14px}
-QWidget#panel QDateEdit,QWidget#panel QSpinBox {font-size:16px;font-weight:600;border-color:$blueBorder}
+QWidget#panel QDateTimeEdit,QWidget#panel QSpinBox {font-size:15px;font-weight:600;border-color:$blueBorder;padding-top:5px;padding-bottom:5px}
 QPushButton#publish {background:#087855;border-color:#056746;color:white;font-weight:600;font-size:14px;padding:10px 22px;border-radius:9px}
 QPushButton#publish:hover {background:#056344}
 QPushButton#publish:pressed {background:#044832}

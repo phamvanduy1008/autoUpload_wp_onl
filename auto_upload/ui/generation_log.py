@@ -24,6 +24,10 @@ class GenerationLog(QWidget):
         title=QLabel("Nhật ký viết bài")
         title.setObjectName("logTitle")
         bar.addWidget(title)
+        self.estimate=QLabel()
+        self.estimate.setObjectName("status")
+        self.estimate.setToolTip("Ước tính cho hàng viết theo các lượt vừa xong, chưa tính hàng sửa.")
+        bar.addWidget(self.estimate)
         bar.addStretch()
         self.summary=QLabel("Chưa có lượt viết")
         self.summary.setObjectName("status")
@@ -47,9 +51,12 @@ class GenerationLog(QWidget):
         self.timer=QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.started=None
+        self.durations=[]
+        self.stopped=0
         self.pending=self.done=self.errors=self.waiting=self.review=self.repairing=0
 
     def history(self,records):
+        self.estimate.clear()
         self.table.setRowCount(0)
         self.summary.setText("Nhật ký dự án hiện tại")
         for at,sku,job,msg in reversed(records):
@@ -75,8 +82,9 @@ class GenerationLog(QWidget):
         self.tick()
         if stage=="Kết quả sửa":
             self.repairing=max(0,self.repairing-1)
-            if detail.startswith("Cần kiểm tra"):self.review+=1
-            elif not detail.startswith("Bỏ qua"):self.done+=1
+            if detail.startswith("Đã dừng"):self.stopped+=1
+            elif detail.startswith("Cần kiểm tra"):self.review+=1
+            elif not detail.startswith(("Bỏ qua","Đã dừng")):self.done+=1
             self.summary.setText(self.outcome("đang chờ"))
             self.timer.stop()
             self.started=None
@@ -92,6 +100,9 @@ class GenerationLog(QWidget):
             self.table.item(0,4).setText(f"{monotonic()-self.started:.1f} s")
 
     def begin(self,rows,model,repairs=0):
+        self.estimate.clear()
+        self.durations.clear()
+        self.stopped=0
         self.pending=len(rows)
         self.done=self.errors=self.waiting=self.review=0
         self.repairing=repairs
@@ -106,6 +117,16 @@ class GenerationLog(QWidget):
             self.append(sku,"Chuẩn bị","Đọc dữ liệu và kiểm tra bài đã lưu")
         else:
             failed=message.startswith("Lỗi")
+            stopped=message.startswith("Đã dừng")
+            self.stopped+=int(stopped)
+            if self.started is not None and not failed and not stopped:
+                self.durations.append(monotonic()-self.started)
+            if self.pending and len(self.durations)>=2:
+                recent=self.durations[-5:]
+                seconds=round(sum(recent)/len(recent)*self.pending)
+                self.estimate.setText(f"Viết còn ~{seconds//60}p {seconds%60:02d}s")
+            else:
+                self.estimate.clear()
             waiting=message.startswith("Chờ bổ sung")
             review=message.startswith("Cần kiểm tra")
             repairing="chờ sửa" in message.casefold()
@@ -113,8 +134,8 @@ class GenerationLog(QWidget):
             self.waiting+=int(waiting)
             self.review+=int(review)
             self.repairing+=int(repairing)
-            self.done+=int(not (failed or waiting or review or repairing))
-            stage=("Lỗi" if failed else "Chờ bổ sung" if waiting else "Cần kiểm tra" if review
+            self.done+=int(not (failed or waiting or review or repairing or stopped))
+            stage=("Đã dừng" if stopped else "Lỗi" if failed else "Chờ bổ sung" if waiting else "Cần kiểm tra" if review
                    else "Chờ sửa" if repairing else "Đã lưu")
             self.append(sku,stage,message)
             self.timer.stop()
@@ -123,10 +144,12 @@ class GenerationLog(QWidget):
 
     def outcome(self,pending_label):
         review=self.review+self.waiting
-        return (f"{self.done} đã lưu   ·   {self.repairing} chờ sửa   ·   "
+        return ((f"{self.stopped} đã dừng · " if self.stopped else "")+
+                f"{self.done} đã lưu   ·   {self.repairing} chờ sửa   ·   "
                 f"{review} cần kiểm tra   ·   {self.errors} lỗi   ·   {self.pending} {pending_label}")
 
     def finish(self):
+        self.estimate.clear()
         self.timer.stop()
         self.started=None
         self.summary.setText(self.outcome("chưa chạy"))

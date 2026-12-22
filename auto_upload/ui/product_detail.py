@@ -33,8 +33,11 @@ class ProductDetail(QDialog):
     def __init__(self,manager,rows,index):
         super().__init__(manager)
         self.manager,self.rows=manager,rows
+        job=getattr(manager,"job",None)
+        self.monitoring=bool(job and job.job.startswith("Viết"))
         self.setWindowTitle("Chi tiết sản phẩm")
-        self.resize(1220,790)
+        screen=self.screen().availableGeometry()
+        self.resize(min(1220,screen.width()-36),min(790,screen.height()-60))
         box=QVBoxLayout(self)
         box.setContentsMargins(18,16,18,16)
         nav=QHBoxLayout()
@@ -49,11 +52,20 @@ class ProductDetail(QDialog):
         nav.addWidget(self.pos)
         self.prev=button(nav,"‹  Trước",lambda:self.open_row(self.index-1))
         self.next=button(nav,"Sau  ›",lambda:self.open_row(self.index+1))
+        self.prev.setShortcut("Alt+Left")
+        self.next.setShortcut("Alt+Right")
+        self.prev.setToolTip("Sản phẩm trước · Alt+←")
+        self.next.setToolTip("Sản phẩm tiếp theo · Alt+→")
         self.summary=QLabel()
         self.summary.setTextFormat(Qt.PlainText)
         self.summary.setObjectName("summary")
         self.summary.setWordWrap(True)
         box.addWidget(self.summary)
+        self.live=QLabel()
+        self.live.setTextFormat(Qt.PlainText)
+        self.live.setWordWrap(True)
+        self.live.setObjectName("summary")
+        box.addWidget(self.live)
         self.tabs=QHBoxLayout()
         box.addLayout(self.tabs)
         self.stack=QStackedWidget()
@@ -84,6 +96,12 @@ class ProductDetail(QDialog):
         split.addWidget(side)
         split.setSizes([760,408])
         self.add_page("Tổng quan",split)
+        self.streaming=QPlainTextEdit()
+        self.streaming.setReadOnly(True)
+        self.streaming.setPlaceholderText("Đang đợi đoạn đầu tiên. Nội dung tạm chưa được kiểm chứng.")
+        self.stream_tab=self.add_page("Đang viết · tạm",self.streaming)
+        self.timeline=browser()
+        self.add_page("Nhật ký AI",self.timeline)
         self.html=QPlainTextEdit()
         self.html.setReadOnly(True)
         self.add_page("HTML",self.html)
@@ -103,7 +121,7 @@ class ProductDetail(QDialog):
             field.setPlaceholderText("Tối đa 2.000 ký tự")
             form.addWidget(field)
             self.fields.append(field)
-        button(form,"Lưu ghi chú",self.store_notes,True)
+        self.save_notes=button(form,"Lưu ghi chú",self.store_notes,True)
         self.note_tab=self.add_page("Ghi chú",notes)
         versions=QWidget()
         version_box=QVBoxLayout(versions)
@@ -113,7 +131,12 @@ class ProductDetail(QDialog):
         tools.addWidget(self.choose,1)
         self.restore=button(tools,"Khôi phục bản này",self.restore_selected)
         self.diff=browser()
-        version_box.addWidget(self.diff)
+        pair=QSplitter()
+        self.old_view,self.new_view=browser(),browser()
+        pair.addWidget(self.old_view)
+        pair.addWidget(self.new_view)
+        version_box.addWidget(pair,3)
+        version_box.addWidget(self.diff,1)
         self.add_page("Phiên bản",versions)
         self.choose.currentIndexChanged.connect(self.compare_selected)
         self.tabs.addStretch()
@@ -121,15 +144,94 @@ class ProductDetail(QDialog):
         self.footer=QHBoxLayout()
         box.addLayout(self.footer)
         self.edit=button(self.footer,"Sửa nội dung",lambda:self.run("edit"))
+        self.skip=button(self.footer,"Dừng bài này",self.skip_row)
+        self.skip.setObjectName("stop")
         self.footer.addStretch()
         self.rewrite=button(self.footer,"Viết lại",lambda:self.run("write"),True)
         self.approve=button(self.footer,"Duyệt bài",lambda:self.run("approve"))
         self.problems.currentRowChanged.connect(self.explain)
         self.open_row(index)
+        if self.monitoring:
+            if hasattr(job,"draft"):job.draft.connect(self.on_text)
+            if self.stream_tab.isVisibleTo(self):self.stack.setCurrentWidget(self.streaming)
+            job.writing.connect(self.on_stage)
+            job.progress.connect(self.on_progress)
+            job.finished.connect(self.on_finished)
+
+    def skip_row(self):
+        if not self.monitoring:return
+        self.manager.job.skipped.add(self.row["sku"])
+        self.skip.setEnabled(False)
+        self.skip.setText("Đã yêu cầu dừng")
+
+    def on_text(self,sku,text):
+        if sku!=self.row["sku"]:return
+        bar=self.streaming.verticalScrollBar()
+        top=bar.value()
+        follow=top>=bar.maximum()-2
+        self.streaming.setPlainText(text)
+        bar.setValue(bar.maximum() if follow else top)
+
+    def on_stage(self,sku,stage,detail):
+        if sku!=self.row["sku"]:return
+        if stage=="Kết quả sửa":self.refresh_saved()
+        else:self.show_log()
+
+    def on_progress(self,i,sku,message):
+        if sku!=self.row["sku"]:return
+        if message=="Đang xử lý…":self.show_log()
+        else:self.refresh_saved()
+
+    def on_finished(self):
+        current={r["path"]:r for r in self.manager.items}
+        if any(r["path"] not in current for r in self.rows):
+            self.live.setText("Danh sách đã thay đổi. Hãy mở lại Chi tiết.")
+            return
+        self.rows=[current[r["path"]] for r in self.rows]
+        self.monitoring=False
+        self.refresh_saved()
+
+    def refresh_saved(self):
+        try:self.open_row(self.index)
+        except (OSError,KeyError,ValueError,TypeError):
+            self.live.show()
+            self.live.setText("Chưa đọc được phiên bản mới. Hãy mở lại Chi tiết.")
+
+    def show_log(self):
+        m=self.manager
+        path=self.row["path"]
+        events=getattr(m,"ai_trace",{}).get((getattr(m,"site",""),path),[])
+        activity=getattr(m,"ai_activity",{}).get(path)
+        self.live.setVisible(self.monitoring)
+        if self.monitoring:
+            text=activity[0] if activity else ("Lỗi" if self.row.get("error") else
+                "Có bản chờ sửa" if self.pending else self.row["state"])
+            if self.row["sku"] in getattr(m.job,"skipped",()):text="Đã yêu cầu dừng"
+            if activity:text+=" · "+(events[-1][1] if events else activity[1])
+            self.live.setText("Chỉ xem khi AI chạy · "+text+" · Xem Nhật ký AI để theo dõi")
+        parts=["<h3>"+escape(self.row["name"])+"</h3>"]
+        if self.ai:
+            content=self.ai["content"]
+            label="Bản chờ sửa" if self.pending else "Bản đã lưu"
+            if activity and not any(stage=="Kết quả" for _,stage,_ in events):
+                label+=" trước lượt này"
+            parts.append(f'<b>{label}</b> · {escape(content.get("title",""))}')
+            parts.append("<p>"+escape(content.get("short_description",""))+"</p>")
+        else:parts.append("<p>Chưa có nội dung đã lưu. Bản xem trước sẽ hiện khi AI lưu kết quả.</p>")
+        if events:
+            parts.append("<h3>Lượt gần nhất trong phiên · mới nhất trước</h3>")
+            parts.extend(f'<p>{at} &nbsp; <b>{escape(stage)}</b> · {escape(detail)}</p>'
+                         for at,stage,detail in reversed(events))
+        else:parts.append("<p>Chưa có lượt gọi AI trong phiên này. Xem Lịch sử để tra cứu các lần trước.</p>")
+        bar=self.timeline.verticalScrollBar()
+        offset=bar.value()
+        self.timeline.setHtml("".join(parts))
+        bar.setValue(offset)
 
     def add_page(self,name,widget):
         index=self.stack.addWidget(widget)
         b=button(self.tabs,name,lambda:self.stack.setCurrentIndex(index))
+        b.setObjectName("filterChip")
         b.setCheckable(True)
         self.buttons.addButton(b,index)
         b.setChecked(index==0)
@@ -139,6 +241,7 @@ class ProductDetail(QDialog):
         if not 0<=index<len(self.rows):return
         if hasattr(self,"row") and not self.leave_notes():return
         self.index=index
+        self.timeline.verticalScrollBar().setValue(0)
         r=self.row=self.rows[index]
         self.pos.setText(f"{index+1} / {len(self.rows)}")
         self.prev.setEnabled(index>0)
@@ -205,9 +308,11 @@ class ProductDetail(QDialog):
                 text,_,why=msg.partition(" — ")
                 if not any(x["fragment"]==text for x in self.issues):
                     self.issues.append(issue("UNSUPPORTED_CLAIM",why or text,"Đối chiếu với mô tả gốc.",text))
-        self.marks=[]
         self.fix.setEnabled(False)
+        self.problems.blockSignals(True)
         self.problems.clear()
+        self.problems.blockSignals(False)
+        self.marks=[]
         self.hint.clear()
         from collections import Counter
         counts=Counter(i["code"] for i in self.issues)
@@ -240,15 +345,40 @@ class ProductDetail(QDialog):
         self.approve.setEnabled(r["valid"] and not (pending or r["ok"] or r["duplicate"] or a.get("editorial_blocks")))
         self.rewrite.setText("Viết lại" if a or r["error"] else "Viết bài")
         self.rewrite.setEnabled(bool(r["sku"]) and not r["duplicate"])
+        active=(self.monitoring and path in getattr(self.manager,"ai_activity",{})
+                and any(item["path"]==path for item in getattr(self.manager.job,"rows",self.rows)))
+        self.skip.setVisible(active and hasattr(self.manager.job,"skipped"))
+        stopped=active and r["sku"] in getattr(self.manager.job,"skipped",())
+        self.skip.setEnabled(not stopped)
+        self.skip.setText("Đã yêu cầu dừng" if stopped else "Dừng bài này")
+        self.stream_tab.setVisible(active)
+        self.streaming.clear()
+        if active:self.on_text(r["sku"],getattr(self.manager,"live_drafts",{}).get(r["sku"],""))
+        elif self.stack.currentWidget()==self.streaming:self.stack.setCurrentIndex(0)
+        self.save_notes.setEnabled(not self.monitoring)
+        for field in self.fields:field.setReadOnly(self.monitoring)
+        if self.monitoring:
+            for action in (self.edit,self.approve,self.rewrite,self.fix,self.restore):action.setEnabled(False)
+        self.show_log()
+        from auto_upload.writing_live import history
+        records=history(getattr(self.manager.store,"db",None),getattr(self.manager,"site",""),path)
+        if records:
+            self.history.append("<h3>Chi tiết AI · 300 sự kiện gần nhất</h3>"+"".join(
+                f"<p>{at} · <b>{escape(stage)}</b> · {escape(detail)}</p>" for at,stage,detail in records))
+            self.history.verticalScrollBar().setValue(0)
 
     def compare_selected(self,i):
         from auto_upload.product_review import compare
-        self.restore.setEnabled(i>=0)
+        self.restore.setEnabled(i>=0 and not self.monitoring)
         if i<0:
+            self.old_view.clear()
+            self.new_view.clear()
             self.diff.setPlainText("Chưa có phiên bản khác khớp nguồn hiện tại.")
             return
         selected=self.versions[i][1]["content"]
         before=self.ai["content"] if self.ai else {"content_html":""}
+        for view,title,content in ((self.old_view,"Phiên bản đã chọn",selected),(self.new_view,"Bài đang xem",before)):
+            view.setHtml(f"<h3>{title}</h3><b>{escape(content.get('title',''))}</b>"+content["content_html"])
         self.diff.setHtml("<h3>Thay đổi so với bài đang xem</h3>"+compare(before,selected))
 
     def restore_selected(self):
@@ -274,10 +404,10 @@ class ProductDetail(QDialog):
         if first is not None:self.problems.setCurrentRow(first)
 
     def explain(self,i):
-        if not 0<=i<len(self.issues):return
+        if not 0<=i<min(len(self.issues),len(self.marks)):return
         item=self.issues[i]
         from auto_upload.product_review import targets
-        self.fix.setEnabled(bool(self.ai and targets(self.ai["content"],item)[0] and not self.row["duplicate"] and self.row["sku"]))
+        self.fix.setEnabled(bool(not self.monitoring and self.ai and targets(self.ai["content"],item)[0] and not self.row["duplicate"] and self.row["sku"]))
         cursor=self.marks[i]
         if cursor and not cursor.isNull():
             self.article.setTextCursor(cursor)

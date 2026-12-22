@@ -1,7 +1,7 @@
 import os
 from threading import Event
 from PySide6.QtCore import QThread, Signal
-from auto_upload.content.batch_rate import BatchRate
+from auto_upload.content.batch_rate import BatchRate,SkipArticle
 from auto_upload.content.product_assets import photo_path
 from auto_upload.job_queue import WritingQueue, AUTO_WRITE
 from auto_upload.content.model_pool import model_order
@@ -10,6 +10,7 @@ from auto_upload.catalogue_jobs import (Registry, Shop, verify_product, remote_s
 
 
 class Jobs(QThread):
+    draft=Signal(str,str)
     progress=Signal(int,str,str)
     writing=Signal(str,str,str)
     categories=Signal(list)
@@ -23,6 +24,10 @@ class Jobs(QThread):
         self.complex_model=os.getenv("GEMINI_COMPLEX_MODEL","").strip() if not (channels.active or {}).get("ai") else ""
         self.job,self.rows,self.site,self.user,self.model=job,rows,site,user,model
         self.stop=Event()
+        self.skipped=set()
+        self.priority={}
+        self.started_skus=set()
+        self.budget=(0,0,{})
         self.paused=Event()
         self.completed_skus=[]
         self.failures=0
@@ -164,13 +169,24 @@ class Jobs(QThread):
         while self.paused.is_set() and not self.stop.wait(.25):pass
         return not self.stop.is_set()
 
+    def watch(self,row):
+        from auto_upload.writing_live import prose
+        sku=row["sku"]
+        self.rate.cancelled=lambda:sku in self.skipped
+        self.rate.preview=lambda raw:self.draft.emit(sku,prose(raw))
+
     def run_writing(self,queue):
         drafts=[r for r in self.rows if not r.get("repair_hash")]
         repairs=[r for r in self.rows if r.get("repair_hash")]
         self.done=len(repairs)
         self.repairs_total=len(repairs)
-        for row in drafts:
+        while drafts:
             if not self.ready():return
+            order=self.priority
+            index=min(range(len(drafts)),key=lambda i:order.get(drafts[i]["sku"],len(order))) if order else 0
+            row=drafts.pop(index)
+            self.started_skus.add(row["sku"])
+            self.watch(row)
             self.rate.begin()
             sku=row["sku"]
             task=row.get("queue_id")
@@ -179,6 +195,7 @@ class Jobs(QThread):
             halt=False
             state="done"
             try:
+                self.rate.checkpoint()
                 if self.fallback and row.get("use_fallback",True):
                     delay=self.rate.models.wait_seconds(self.model,self.fallback)
                     if delay:
@@ -192,10 +209,14 @@ class Jobs(QThread):
                     if message.startswith("Đã viết · chờ sửa"):
                         article=pending_preview(row["path"],read(row["path"])) or article
                     if article.get("repair_body"):
+                        row["used_tokens"],row["used_cost"]=self.rate.tokens,self.rate.cost
                         repairs.append(queue.defer(row,article,max(self.rate.spent(),article.get("write_seconds",0))))
                         self.repairs_total=len(repairs)
                         state="repair_pending"
                         message+=" · đã lưu, chờ sửa"
+            except SkipArticle:
+                message="Đã dừng riêng · giữ bản đã lưu"
+                state="cancelled"
             except Exception as exc:
                 self.failures+=1
                 state="failed"
@@ -212,9 +233,12 @@ class Jobs(QThread):
             if halt:return
         for index,row in enumerate(repairs,1):
             if not self.ready():return
+            self.watch(row)
             sku=row["sku"]
             task=row["queue_id"]
             self.rate.begin(row["spent"])
+            self.rate.tokens=row.get("used_tokens",0)
+            self.rate.cost=row.get("used_cost",0)
             queue.transition(task,"repair_running")
             self.writing.emit(sku,"Hàng sửa",f'{index}/{len(repairs)} · còn {max(0,120-row["spent"]):.0f}s')
             try:
@@ -222,9 +246,12 @@ class Jobs(QThread):
                 message=repair_saved(row,self.store,self.client,self.rate,self.model,
                     self.fallback if row.get("use_fallback",True) else "",
                     lambda stage,detail:self.writing.emit(sku,stage,detail))
+            except SkipArticle:
+                message="Đã dừng riêng · giữ bản đã lưu"
             except Exception as exc:
                 message="Cần kiểm tra · giữ bản ban đầu · "+friendly(exc)
             state="needs_review" if message.startswith("Cần kiểm tra") else "superseded" if message.startswith("Bỏ qua") else "done"
+            if message.startswith("Đã dừng riêng"):state="cancelled"
             if state=="needs_review":
                 from auto_upload.product_review import record_error
                 record_error(row,message,"Sửa chưa đạt")
@@ -241,6 +268,7 @@ class Jobs(QThread):
         try:
             if self.job.startswith("Viết"):
                 self.rate=BatchRate()
+                self.rate.token_cap,self.rate.cost_cap,self.rate.prices=self.budget
                 from auto_upload.ai_routes import Writer
                 self.client=Writer(self.model,",".join(filter(None,[self.fallback,self.complex_model])))
                 self.run_writing(queue)

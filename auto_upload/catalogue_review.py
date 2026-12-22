@@ -14,8 +14,24 @@ class ArticleReview:
     def __init__(self):
         self.fields = {}
         self.articles = []
+        self.paragraphs = {}
+        self.matches = {}
+
+    def index_paragraphs(self,sku,html):
+        if not sku:return
+        body=re.split(r"<h[23][^>]*>[^<]*(?:<[^>]+>)*\s*THÔNG TIN LIÊN HỆ",html,1,flags=re.I)[0]
+        body=re.sub(r"<(table|figure|footer)\b.*?</\1>","",body,flags=re.I|re.S)
+        for text in re.findall(r"<p\b[^>]*>(.*?)</p>",body,re.I|re.S):
+            paragraph=plain(text)
+            if len(paragraph.split())<30:continue
+            key=hashlib.sha256(paragraph.encode()).digest()
+            other=self.paragraphs.setdefault(key,sku)
+            if other==sku:continue
+            for source,target in ((sku,other),(other,sku)):
+                self.matches.setdefault(source,{}).setdefault(target,paragraph[:110])
 
     def add(self, sku, content):
+        self.index_paragraphs(sku,content.get("content_html",""))
         warnings = []
         for key, label in (("title", "tiêu đề"), ("focus_keyword", "từ khóa chính"),
                            ("meta_description", "mô tả meta")):

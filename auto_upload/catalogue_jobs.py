@@ -269,6 +269,7 @@ def generate(path,product,model,client,rate,force,notify=None,fallback=None,dist
         result["review_feedback"]=feedback
     from auto_upload.automation import keep_preview
     problems=editorial_issues(product,result,path=path)
+    if isinstance(rate,BatchRate):rate.checkpoint()
     if problems:
         keep_preview(path,product,result,HOME/"pending_editor"/(digest(str(path.resolve()))+".json"))
         report=result["seo_preflight"]
@@ -335,6 +336,7 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
                      for k in ("input","output","thinking","total")}
     result["repair_seconds"]=round(rate.spent()-row["spent"],3)
     result["repair_status"]=reason or ("improved" if keep else "kept")
+    if hasattr(rate,"checkpoint"):rate.checkpoint()
     if not current():return "Bỏ qua sửa · bài đã duyệt hoặc đã thay đổi"
     if result.get("editorial_blocks"):
         if row.get("separate"):
