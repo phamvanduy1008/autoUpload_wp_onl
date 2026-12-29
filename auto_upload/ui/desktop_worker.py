@@ -1,4 +1,6 @@
 import os
+import time
+import asyncio
 from threading import Event
 from PySide6.QtCore import QThread, Signal
 from auto_upload.content.batch_rate import BatchRate,SkipArticle
@@ -7,6 +9,10 @@ from auto_upload.job_queue import WritingQueue, AUTO_WRITE
 from auto_upload.content.model_pool import model_order
 from auto_upload.catalogue_jobs import (Registry, Shop, verify_product, remote_signature, generate, repair_saved, publisher, friendly, now, MIN_LEAD,
                             article_for, digest, read, sidecar, httpx)
+
+
+class StopWaiting(asyncio.CancelledError):
+    """Leave the active queue entry recoverable on manual stop."""
 
 
 class Jobs(QThread):
@@ -21,6 +27,12 @@ class Jobs(QThread):
         self.project_id=getattr(getattr(parent,"store",None),"project_id","")
         self.fallback=fallback
         from auto_upload import channels
+        from auto_upload.ai_routes import free_provider,order
+        self.groq_free=job.startswith("Viết") and free_provider(channels.active or {})=="groq"
+        if self.groq_free:
+            model,*alternatives=order(channels.active,{"groq"})
+            self.fallback=",".join(alternatives)
+            rows=[dict(row,use_fallback=True) for row in rows]
         self.complex_model=os.getenv("GEMINI_COMPLEX_MODEL","").strip() if not (channels.active or {}).get("ai") else ""
         self.job,self.rows,self.site,self.user,self.model=job,rows,site,user,model
         self.stop=Event()
@@ -98,6 +110,8 @@ class Jobs(QThread):
         if row.get("reviewed_hash") and row["reviewed_hash"]!=digest(article_for(path,product)["content"]):
             raise ValueError("Bài đã đổi sau khi đối chiếu.")
         if job in ("Viết AI","Viết lại",AUTO_WRITE):
+            if not sku.strip() or not str(product.get("Tên sản phẩm") or "").strip() or row.get("duplicate"):
+                raise ValueError("Kiểm tra tên và SKU trước khi gọi AI.")
             if row.get("edit_issue"):
                 from auto_upload.product_review import patch_article
                 return patch_article(path,product,row,self.client,self.rate,self.model,self.fallback,
@@ -143,7 +157,7 @@ class Jobs(QThread):
             return generate(path,product,model,self.client,self.rate,force,
                             notify=lambda stage,detail:self.writing.emit(sku,stage,detail),fallback=fallback,
                             distinct=row.get("distinct",False),feedback=row.get("review_feedback",""),
-                            repairs=row.get("repairs",2),task_id=row.get("queue_id"),library=self.tags,previous_error=row.get("error",""))
+                            repairs=row.get("repairs",0),task_id=row.get("queue_id"),library=self.tags,previous_error=row.get("error",""))
         if job=="Đăng ngay":
             content=article_for(path,product)["content"]
             if self.store.approved().get(str(path))!=digest(content):
@@ -173,7 +187,40 @@ class Jobs(QThread):
         from auto_upload.writing_live import prose
         sku=row["sku"]
         self.rate.cancelled=lambda:sku in self.skipped
-        self.rate.preview=lambda raw:self.draft.emit(sku,prose(raw))
+        if self.groq_free:self.rate.models.on_quota=lambda delay:self.wait_quota(sku,delay)
+        from auto_upload.writing_live import partial
+        def preview(raw):
+            text=prose(raw)
+            if text:
+                partial(getattr(self.store,"db",None),self.site,row["path"],row.get("source"),text)
+                self.draft.emit(sku,text)
+        self.rate.preview=preview
+
+    def wait_quota(self,sku,delay):
+        from auto_upload.quota import clock
+        started=time.monotonic()
+        target=started+delay
+        self.writing.emit(sku,"Chờ quota",f"Groq Free · tự thử lại lúc {clock(time.time()+delay)} (giờ VN)")
+        try:
+            while True:
+                self.rate.checkpoint()
+                if self.stop.is_set():raise StopWaiting()
+                remaining=target-time.monotonic()
+                if remaining<=0 and not self.paused.is_set():break
+                self.stop.wait(min(.5,remaining) if remaining>0 else .5)
+        finally:
+            self.rate.started+=time.monotonic()-started
+        self.writing.emit(sku,"Tiếp tục","Đang thử lại Groq Free")
+
+    def guarded_write(self,row,call):
+        config = getattr(self,"cloud_config",None)
+        if not config:
+            return call()
+        if row.get("duplicate") or not row.get("sku"):
+            raise ValueError("Không thể giữ chỗ cho SKU trùng hoặc trống")
+        from auto_upload.cloud_sync import guarded_write
+        return guarded_write(config,self.store,row,call,
+                             lambda text:self.writing.emit(row["sku"],"Đồng bộ",text),quota_pool=self.rate.models if self.groq_free else None)
 
     def run_writing(self,queue):
         drafts=[r for r in self.rows if not r.get("repair_hash")]
@@ -196,12 +243,12 @@ class Jobs(QThread):
             state="done"
             try:
                 self.rate.checkpoint()
-                if self.fallback and row.get("use_fallback",True):
+                if not self.groq_free and self.fallback and row.get("use_fallback",True):
                     delay=self.rate.models.wait_seconds(self.model,self.fallback)
                     if delay:
                         self.writing.emit(sku,"Chờ model",f"Tất cả model đang tạm nghỉ · {delay:.0f}s")
                         self.rate.sleep(delay)
-                message=self.process(row)
+                message=self.guarded_write(row,lambda:self.process(row))
                 if message.startswith("Cần kiểm tra"):state="needs_review"
                 if task and message.startswith("Đã viết") and row.get("repairs",2):
                     from auto_upload.automation import pending_preview
@@ -223,6 +270,9 @@ class Jobs(QThread):
                 message="Lỗi · "+friendly(exc)
                 code=getattr(exc,"code",None) or getattr(getattr(exc,"response",None),"status_code",None)
                 halt=code in (401,403,429) or str(exc).startswith("Các model AI đang")
+            if state in ("done","repair_pending") and message.startswith("Đã viết"):
+                from auto_upload.writing_live import partial
+                partial(getattr(self.store,"db",None),self.site,row["path"],row.get("source"),"")
             if state=="failed":
                 from auto_upload.product_review import record_error
                 record_error(row,message,self.job)
@@ -243,9 +293,9 @@ class Jobs(QThread):
             self.writing.emit(sku,"Hàng sửa",f'{index}/{len(repairs)} · còn {max(0,120-row["spent"]):.0f}s')
             try:
                 self.rate.remaining()
-                message=repair_saved(row,self.store,self.client,self.rate,self.model,
+                message=self.guarded_write(row,lambda:repair_saved(row,self.store,self.client,self.rate,self.model,
                     self.fallback if row.get("use_fallback",True) else "",
-                    lambda stage,detail:self.writing.emit(sku,stage,detail))
+                    lambda stage,detail:self.writing.emit(sku,stage,detail)))
             except SkipArticle:
                 message="Đã dừng riêng · giữ bản đã lưu"
             except Exception as exc:
@@ -269,9 +319,13 @@ class Jobs(QThread):
             if self.job.startswith("Viết"):
                 self.rate=BatchRate()
                 self.rate.token_cap,self.rate.cost_cap,self.rate.prices=self.budget
+                if self.groq_free:
+                    self.rate.cost_cap=0
+                    self.rate.prices={}
                 from auto_upload.ai_routes import Writer
                 self.client=Writer(self.model,",".join(filter(None,[self.fallback,self.complex_model])))
-                self.run_writing(queue)
+                try:self.run_writing(queue)
+                except StopWaiting:return
                 return
             self.shop=Shop(publisher(self.site,self.user),self.store)
             for i,row in enumerate(self.rows):

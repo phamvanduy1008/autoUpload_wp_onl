@@ -15,9 +15,9 @@ def auto_write_rows(items, group=""):
     """Keep catalogue order and protect approved articles."""
     return [dict(row, retry_article=bool(row["valid"]))
             for row in items
-            if (not group or row["group"] == group)
+            if (not group or row["group"] == group) and not row.get("remote_writing")
             and not row.get("needs_identity") and row["sku"] and not row["duplicate"] and not row["ok"]
-            and not row.get("remote") and not row.get("protected") and not row.get("has_candidate")
+            and not row.get("remote") and not row.get("protected") and not row.get("has_candidate") and not row.get("incomplete") and not row.get("pending_draft")
             and (not row["valid"] or row["error"] or outside_range(row) or row.get("needs_repair"))]
 
 
@@ -68,6 +68,19 @@ class WritingQueue:
             row = json.loads(snapshot)
             row.update(queue_id=identifier, path=Path(row["path"]))
             yield job, row, state
+
+    def selected_repairs(self, site, picked):
+        """Resume only the newest matching task per visible, selected product."""
+        wanted={r["path"].resolve():r for r in picked}
+        found={}
+        for job,task,state in self.recoverable(site):
+            item=wanted.get(task["path"])
+            if (item and state in ("repair_pending","repair_running") and task.get("repair_hash")
+                    and task["sku"]==item["sku"] and task["source"]==item["source"]
+                    and not item.get("duplicate") and not item.get("needs_identity")
+                    and (not item.get("ok") or task.get("separate"))):
+                found[task["path"]]=task
+        return [found[p] for p in wanted if p in found]
 
     def defer(self,row,article,spent):
         from auto_upload.automation import digest

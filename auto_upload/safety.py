@@ -12,6 +12,26 @@ from auto_upload.catalogue_jobs import article_for
 from auto_upload.content.product_assets import photo_path
 
 
+def daily_target(home,index,site,when):
+    from auto_upload.automation import digest
+    folder=home/"backups"/"daily"/digest([str(index),site])[:24]
+    folder.mkdir(parents=True,exist_ok=True)
+    return folder/f"project-{when:%Y%m%d}.zip"
+
+
+def prune_daily(target,keep=7):
+    import re
+    if not target.is_file() or keep<1:return
+    with ZipFile(target) as z:
+        if z.testzip():return
+    folder=target.parent
+    if folder.parent.name!="daily" or not re.fullmatch("[a-f0-9]{24}",folder.name):return
+    owned=sorted(p for p in folder.iterdir() if re.fullmatch(r"project-[0-9]{8}\.zip",p.name)
+                 and p.is_file() and not p.is_symlink())
+    for old in owned[:-keep]:
+        if old!=target:old.unlink()
+
+
 def space(path,required=0):
     path=Path(path).absolute()
     while not path.exists():

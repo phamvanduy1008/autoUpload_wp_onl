@@ -70,6 +70,11 @@ def normalize(product,ai):
         raise ValueError("Nguồn đã thay đổi, hãy kiểm tra bài trước.")
     result=deepcopy(ai)
     c=result["content"]
+    if c.get("studio_profile"):
+        c["slug"]=slugify(c["title"])
+        result["content"]=validate(json.dumps(c))
+        result["seo_preflight"]=audit(product,result["content"])
+        return result
     if ai.get("normalized_v8")==digest(c):
         return result
     name=product["Tên sản phẩm"].strip()

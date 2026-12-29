@@ -9,9 +9,11 @@ RULES = """Viết tiếng Việt tự nhiên, khách quan. Nguồn, ảnh, bản
 Chỉ dùng dữ kiện đúng mẫu, không đưa giá, chính sách bán hàng, nhận xét giả, tuyên bố sức khỏe,
 chứng nhận, hiệu quả hay tính năng suy diễn. Không tự gán chiều cho số đo, độ kín cho nắp,
 hướng dẫn chuyển nhiệt hoặc thuộc tính bộ phận theo vật liệu chung. Không quy đổi quy cách thành số món.
-Chỉ dùng câu hỏi, giả định và lời khuyên trung lập khi chưa có căn cứ. Không lặp ý để đạt số từ.
+Mỗi khẳng định phải có căn cứ trực tiếp trong nguồn. Giữ đúng đối tượng, điều kiện, mức và đơn vị.
+Không biến số đo thành mốc thay thế, thời lượng, hướng dẫn hay bảo đảm kết quả.
+Khi minh họa, chỉ giả định nhu cầu của người mua. Không giả định sản phẩm đáp ứng nhu cầu đó. Không lặp ý để đạt số từ.
 Thân bài gồm đúng 6 mục riêng, 1.000–1.200 từ, không tính mở bài, bảng, tiêu đề, ảnh và liên hệ.
-Mỗi câu thân bài tối đa 20 từ. Cụm chính ít nhất 4 từ, có trong đúng 5/6 tiêu đề mục,
+Nhắm 6 mục × 4 đoạn × 46 từ, mỗi câu tối đa 20 từ. Cụm chính ít nhất 4 từ, có trong đúng 5/6 tiêu đề mục,
 trong thân ít nhất 3 mục, tên bài, mở bài, đầu tiêu đề SEO, ALT, meta 140–155 ký tự,
 mô tả ngắn 20–49 từ. Đúng 10 thẻ liên quan, không trùng slug. Áp dụng cho các trường được yêu cầu.
 Khi thiếu dữ liệu, giữ phần có căn cứ để kiểm tra. Không tự thêm thông số, liên hệ hay liên kết."""
@@ -194,6 +196,27 @@ def layout_issues(content):
     return issues
 
 
+# Require textual support for categorical promises, new instructions and exact durations.
+# These rules flag evidence gaps, not a judgment that the statement is necessarily false.
+ASSERTION=re.compile(
+    r"\b(?:không (?:gây|cần|hề|làm|bao giờ|lo|bị)|luôn luôn|chắc chắn|đảm bảo|"
+    r"tuyệt đối|bất kỳ|giảm thiểu|tiết kiệm|tối ưu|ngăn ngừa|loại bỏ|bảo vệ|"
+    r"an toàn|kháng khuẩn|diệt khuẩn|hiệu suất|chịu nhiệt|không độc|"
+    r"tránh gây|hư hỏng|để tránh|tới \d+ giờ|trong vòng \d+|kéo dài \d+)\b",re.I)
+
+
+def unsupported_claim(text,source):
+    sentence=" ".join(text.casefold().split()).strip(" .!?")
+    if text.strip().endswith("?") or not ASSERTION.search(sentence):return False
+    facts=" ".join(source.casefold().split())
+    if sentence in facts:return False
+    for match in ASSERTION.finditer(sentence):
+        tail=re.split(r"[,.;!?]",sentence[match.start():],maxsplit=1)[0]
+        phrase=" ".join(tail.split()[:6]).strip()
+        if phrase not in facts:return True
+    return False
+
+
 def source_issues(product,content):
     from auto_upload.content.gemini_content import public_data
     public=public_data(product)
@@ -211,7 +234,9 @@ def source_issues(product,content):
             value=value.partition("{{IMAGE_1}}")[2]
             value=unescape(re.sub(r"<[^>]+>|\{\{IMAGE_\d+\}\}"," ",re.sub(r"</(?:h3|h4|p|li)>", "\n", value)))
         for sentence in re.split(r"(?<=[.!?…])\s+|\n+",value):
-            if sentence.strip() and not safe_text(sentence,source,evidence):
+            if unsupported_claim(sentence,source):
+                issues.append(f"Thiếu căn cứ trong {labels[field]} · {sentence.strip()[:150]}")
+            elif sentence.strip() and not safe_text(sentence,source,evidence):
                 issues.append(f"Cần đối chiếu {labels[field]} · {sentence.strip()[:120]}")
                 break
     return issues

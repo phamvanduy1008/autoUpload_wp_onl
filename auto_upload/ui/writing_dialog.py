@@ -48,19 +48,19 @@ class WritingDialog(QDialog):
             layout.addWidget(widget)
             return widget
         label(scope,"sectionTitle")
-        label("Viết theo thứ tự nhóm. Tự kiểm tra nguồn, bổ sung độ dài và SEO trước khi lưu. Sửa câu chữ sau lượt viết. Tối đa 120 giây xử lý mỗi bài. Không phụ thuộc ô tìm kiếm hoặc dấu tích.")
+        label("V11 · Viết một lượt theo dữ liệu từng sản phẩm. Kiểm tra nguồn và SEO trên máy, lưu nháp khi cần đối chiếu. Chạy theo nhóm, không theo ô tìm kiếm hay dấu tích.")
         from auto_upload.job_queue import outside_range
-        self.groups={id(r):("length" if outside_range(r) else "failed" if r["error"] else "quality" if r.get("needs_repair") else "missing") for r in rows}
+        self.groups={id(r):("length" if outside_range(r) else "quality" if r["valid"] else "failed" if r["error"] else "missing") for r in rows}
         errors=list(self.groups.values()).count("failed")
         lengths=list(self.groups.values()).count("length")
         quality=list(self.groups.values()).count("quality")
-        self.quality=QCheckBox(f"Sửa bài chưa đạt SEO hoặc cần kiểm chứng ({quality})")
+        self.quality=QCheckBox(f"Viết lại bài đã lưu cần kiểm tra ({quality})")
         missing=len(rows)-errors-lengths-quality
-        self.length=QCheckBox(f"Biên tập bài ngoài 1.000–1.200 từ ({lengths})")
+        self.length=QCheckBox(f"Viết lại bài ngoài độ dài mục tiêu ({lengths})")
         self.missing=QCheckBox(f"Chưa có nội dung ({missing})")
-        self.failed=QCheckBox(f"Thử lại bài lỗi ({errors})")
+        self.failed=QCheckBox(f"Thử lại bài lỗi chưa có nội dung ({errors})")
         for box,count in [(self.missing,missing),(self.failed,errors),(self.length,lengths),(self.quality,quality)]:
-            box.setChecked(bool(count))
+            box.setChecked(bool(count) and box in (self.missing,self.failed))
             box.setEnabled(bool(count))
             layout.addWidget(box)
         count_row=QHBoxLayout()
@@ -77,14 +77,14 @@ class WritingDialog(QDialog):
         label(f"Model chính · {parent.model.currentText()}")
         opts=QHBoxLayout()
         layout.addLayout(opts)
-        opts.addWidget(QLabel("Lượt sửa câu chữ sau khi lưu"))
-        self.repairs=QComboBox()
-        self.repairs.addItems(["0","1","2"])
-        self.repairs.setCurrentIndex(2)
-        opts.addWidget(self.repairs)
         self.backup=QCheckBox("Dùng model dự phòng khi lỗi tạm thời")
         self.backup.setChecked(bool(parent.fallbacks.text().strip()))
         self.backup.setEnabled(self.backup.isChecked())
+        from auto_upload import channels,ai_routes
+        if ai_routes.free_provider(channels.active or {})=="groq":
+            self.backup.setChecked(True)
+            self.backup.setEnabled(False)
+            self.backup.setText("Groq Free · tự đổi 3 model, hết lượt sẽ chờ và tự tiếp tục")
         layout.addWidget(self.backup)
         self.review_after=QCheckBox("Mở danh sách chờ duyệt sau khi kiểm tra · không đăng web")
         self.review_after.setChecked(True)
@@ -102,20 +102,20 @@ class WritingDialog(QDialog):
         self.submit.clicked.connect(self.accept)
         footer.addWidget(self.submit)
         for sig in (self.quality.toggled,self.missing.toggled,self.length.toggled,self.failed.toggled,self.limit.valueChanged,
-                    self.repairs.currentIndexChanged,self.backup.toggled):
+                    self.backup.toggled):
             sig.connect(self.refresh)
         self.refresh()
 
     def refresh(self,*args):
         candidates=[r for r in self.rows if getattr(self,self.groups[id(r)]).isChecked()]
         self.limit.setMaximum(max(1,len(candidates)))
-        self.chosen=[dict(r,repairs=self.repairs.currentIndex(),use_fallback=self.backup.isChecked())
+        self.chosen=[dict(r,repairs=0,use_fallback=self.backup.isChecked())
                      for r in candidates[:self.limit.value()]]
         n=len(self.chosen)
         self.submit.setText(f"Bắt đầu viết ({n})")
         self.submit.setEnabled(bool(n))
         if not n:
-            self.estimate.setText("Chọn ít nhất một nhóm bài.")
+            self.estimate.setText("Chọn nhóm cần xử lý. Bài đã lưu chỉ được sửa khi bạn tích chọn.")
             return
         text="STT "+", ".join(str(r["stt"] or r["sku"]) for r in self.chosen[:8])
         if n>8:text+=f" và {n-8} bài khác"

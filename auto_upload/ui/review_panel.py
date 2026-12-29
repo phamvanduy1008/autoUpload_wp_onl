@@ -24,7 +24,7 @@ class ReviewPanel(QWidget):
         self.title.setObjectName("heading")
         top.addWidget(self.title,1)
         self.filter=QComboBox()
-        self.filter.addItems(["Chưa duyệt","Cần kiểm tra","SEO dưới 15","Đã duyệt","Đã đăng"])
+        self.filter.addItems(["Chưa duyệt","Cần xử lý","SEO dưới 15","Đã duyệt","Đã đăng"])
         self.filter.addItems(["Lượt viết gần nhất","Bản AI chờ sửa","Trùng nội dung"])
         self.filter.currentIndexChanged.connect(lambda:self.refresh(reset=True))
         top.addWidget(self.filter)
@@ -73,7 +73,7 @@ class ReviewPanel(QWidget):
             if mode==5:return str(r["path"]) in recent and (candidate or r["valid"] and not r["ok"])
             if mode==7:return bool(r.get("seo_duplicates"))
             if not r["valid"]:return False
-            return (not r["ok"],r["state"]=="Cần kiểm tra",not r["ok"] and int(r["score"].split("/")[0])<15,r["ok"],published(r))[mode]
+            return (not r["ok"],r["state"]=="Cần xử lý",not r["ok"] and int(r["score"].split("/")[0])<15,r["ok"],published(r))[mode]
         self.rows=[r for r in self.manager.items if matches(r)]
         self.index=next((i for i,r in enumerate(self.rows) if focus and r["path"]==focus["path"]),
                         min(self.index,len(self.rows)-1) if focus and self.rows else 0)
@@ -113,7 +113,8 @@ class ReviewPanel(QWidget):
             self.article.setHtml(article)
             from auto_upload.ui.quality import annotate
             self.findings=annotate(self.article,product,ai["content"])
-            blocks=list(ai.get("editorial_blocks") or [])
+            from auto_upload.writing_state import display_blocks
+            blocks=display_blocks(ai.get("editorial_blocks") or [])
             if candidate:blocks.insert(0,"Bản mới cần sửa. Chọn Sửa bài và lưu phiên bản trước khi duyệt.")
             self.seo.setHtml("".join(f'<p style="color:#ac451f">{escape(str(x))}</p>' for x in blocks+self.findings+r["flags"])+seo)
         except Exception as exc:
@@ -123,7 +124,7 @@ class ReviewPanel(QWidget):
     def approve(self):
         if not self.manager.free() or not self.buttons[-1].isEnabled():return
         r=self.current()
-        if r["state"]=="Cần kiểm tra" or r["flags"] or getattr(self,"findings",[]):
+        if r["state"]=="Cần xử lý" or r["flags"] or getattr(self,"findings",[]):
             if QMessageBox.question(self,"Còn cảnh báo",f'Đã đối chiếu các cảnh báo của SKU {r["sku"]} với catalogue?',
                                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         try:

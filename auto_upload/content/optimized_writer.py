@@ -52,7 +52,7 @@ RULES = standard.RULES
 BODY = """Cụm chính ít nhất 4 từ, ưu tiên 4–7 từ và thương hiệu có căn cứ. Dùng nguyên cụm trong mở bài,
 5 trong 6 tiêu đề chính và thân ít nhất ba mục. Thân bài bắt buộc 1.000–1.200 từ, mục tiêu 1.100 từ tiếng Việt.
 Không tính mở bài, thông số, tiêu đề, chú thích ảnh, liên hệ. Chia thành 6 mục khác nhau,
-mỗi mục khoảng 180 từ, 4 đoạn 42–48 từ, mỗi đoạn 4 câu ngắn, mỗi câu 10–18 từ.
+mỗi mục khoảng 180 từ, 4 đoạn 45–48 từ, mỗi đoạn 4 câu ngắn, trung bình 11–12 từ/câu.
 Giải thích ý nghĩa thông số và giới hạn thực tế, cách đối chiếu nhu cầu của người mua,
 minh họa bằng tình huống giả định có căn cứ. Không lặp ý, không thêm đặc tính để kéo dài.
 Không lặp ý hay đưa đánh giá, không suy ra
@@ -187,8 +187,19 @@ def _request(client,model,parts,prompt,schema,stage,log,rate,level,notify):
             return parsed
         except Exception as exc:
             code = getattr(exc,"code",None)
+            if isinstance(exc,InvalidModelOutput) and getattr(exc,"usage",None):
+                u=exc.usage
+                entry["usage"]=dict(input=u.get("prompt_tokens",0),output=u.get("completion_tokens",0),
+                                    thinking=0,total=u.get("total_tokens",0))
+                if isinstance(rate,BatchRate):rate.tokens+=entry["usage"]["total"] or 0
             entry["error"] = str(code or type(exc).__name__)
             print("Error",entry["error"],flush=True)
+            if getattr(log,"single_pass",False):
+                if fragments:
+                    raise ValueError("Đã nhận nội dung nhưng chưa xác thực được JSON. Giữ bản khôi phục.") from exc
+                if isinstance(exc,InvalidModelOutput):
+                    raise ValueError("AI trả JSON không hợp lệ. Giữ nguyên bài hiện tại.") from exc
+                raise
             # Preserve the per-article budget for another configured route.
             if isinstance(rate,BatchRate) and getattr(log,"fallback",None) and (
                 code in (429,500,502,503,504) or isinstance(exc,(TimeoutError,httpx.TransportError))
@@ -224,6 +235,7 @@ def _request(client,model,parts,prompt,schema,stage,log,rate,level,notify):
             if attempt==1 or (code not in (429,500,502,503,504) and not isinstance(exc,(httpx.TransportError,TimeoutError))):
                 raise
         finally:
+            if fragments and getattr(log,"single_pass",False):log.raw_response="".join(fragments)
             entry["seconds"] = round(time.monotonic()-start,2)
             if notify:
                 info=entry.get("error") or str(entry.get("usage",{}).get("total") or 0)+" token"
@@ -310,8 +322,18 @@ def optimized(client,rate,model,key,contents,version,product,mode,settings,fallb
     custom = settings.get("default","")+"\n"+categories.get(data["Nhóm hàng"],categories.get(data["Danh mục"],""))
     log = CallLog(fallback,notify)
     log.defer_edits=settings.get("defer_edits",False)
-    draft = write_article(client,rate,model,key,contents,version,product,mode,log,custom,
-                          repairs=settings.get("repairs",2),notify=notify,distinct=settings.get("distinct",False),revision=settings.get("revision"))
+    log.first_pass=settings.get("first_pass",False)
+    if settings.get("studio_v11"):
+        from .studio_writer import write
+        try:
+            draft=write(client,rate,model,key,version,product,settings,log,notify)
+        except Exception:
+            if getattr(log,"raw_response",""):
+                settings["recovery_text"]=log.raw_response
+            raise
+    else:
+        draft = write_article(client,rate,model,key,contents,version,product,mode,log,custom,
+                              repairs=settings.get("repairs",2),notify=notify,distinct=settings.get("distinct",False),revision=settings.get("revision"))
     draft["calls"]=list(log)
     if log.writer and log.writer!=model:
         draft["requested_model"]=model
@@ -319,6 +341,11 @@ def optimized(client,rate,model,key,contents,version,product,mode,settings,fallb
     if log:
         draft["model_version"]=next((e.get("version") for e in log if not e.get("error")),None)
     return draft
+
+
+def edit_error(exc):
+    from auto_upload.ai_routes import AIError
+    return str(exc) if isinstance(exc,(AIError,InvalidModelOutput)) else type(exc).__name__
 
 
 class Fix(BaseModel):
@@ -475,17 +502,18 @@ def fast_article(client,rate,model,key,contents,version,product,log,rules,repair
     if product.get("Dữ liệu cột") and public["Quy cách đóng gói"]:
         facts["Quy cách đóng gói"]=public["Quy cách đóng gói"]
     source = json.dumps(facts,ensure_ascii=False)
-    preferred,meta = ("","") if distinct or revision else container_seo(public)
+    routed_text=model.startswith("groq:")
+    preferred,meta = ("","") if distinct or revision or routed_text else container_seo(public)
     evidence=Evidence(" ".join((public["Tên sản phẩm"],public["Mô tả gốc"],"Xuất xứ: "+public["Nguồn gốc"])))
-    if not preferred and not revision and not distinct:
+    if not routed_text and not preferred and not revision and not distinct:
         preferred=focus_hint(public["Tên sản phẩm"])
     from auto_upload.content.seo_v8 import preferred_phrase,phrase_words
-    if not revision and not distinct and not evidence.ambiguous_brand:
+    if not routed_text and not revision and not distinct and not evidence.ambiguous_brand:
         hint=preferred_phrase(public["Tên sản phẩm"])
         if hint and not preferred:preferred=hint
     if preferred and phrase_words(preferred)<4:
         preferred,meta="",""
-    snippet=verified_snippet(public) if not revision and not distinct else None
+    snippet=verified_snippet(public) if not routed_text and not revision and not distinct else None
     if "Nghiên cứu ảnh" in product:
         rules += " Viết mới hoàn toàn. Chỉ sử dụng tên và mô tả trong nguồn. Không lấy thông tin từ sản phẩm gần giống."
         rules += " Nếu thiếu căn cứ, nêu dữ liệu cần bổ sung trong review_reason, không suy diễn."
@@ -525,6 +553,7 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
     columns = column_writer.brief_fields(product,public)
     from auto_upload.content import groq_writer
     groq=model.startswith("groq:") and not columns and not revision and bool(public["Mô tả gốc"])
+    from auto_upload.content.seo_checks import editorial_issues
     column_verify_failed=False
     if columns:
         angle = column_writer.angle(product,distinct)
@@ -612,6 +641,7 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
 
     best=None
     checked={}
+    claim_audit=None
     editor_error=""
     def edit(parts,instruction,schema,stage):
         # A short, self-contained verification prompt needs only the facts and candidate passages.
@@ -622,6 +652,8 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
         standard.polish(body,public,evidence)
         local_cleanup(body,source,public)
         fast_editor.polish(body,evidence)
+        if groq and not body.seo_title.casefold().startswith(body.focus_keyword.casefold()):
+            body.seo_title=body.focus_keyword[:1].upper()+body.focus_keyword[1:]
         trimmed=trim_excess(body)
         if not columns:
             fast_editor.repair_search(body,public,evidence,(low,high))
@@ -629,9 +661,10 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
         score=audit(product,candidate["content"])
         return candidate,score,trimmed
 
-    # One critical correction before queueing optional style work.
+    # New Studio jobs finish verification in the same task, even with zero AI revisions.
+    first_pass=getattr(log,"first_pass",False) and saved is None
     defer_edits=getattr(log,"defer_edits",False)
-    inline=not columns and not repairs and isinstance(rate,BatchRate) and saved is None and not defer_edits
+    inline=not first_pass and not columns and not repairs and isinstance(rate,BatchRate) and saved is None and not defer_edits
     for turn in range(repairs+1+int(inline)):
         if evidence.ambiguous_brand:
             def omit_brand(text):
@@ -676,13 +709,54 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
             data,report,removed=assess()
         except ValueError as exc:
             if best is None:raise
-            editor_error=type(exc).__name__
+            editor_error=edit_error(exc)
             break
         n=report["main_words"]
-        if turn==0 and n<low and not defer_edits and (not columns or client is not None):
+        from . import claim_review
+        if (turn==0 and client is not None and not columns and not defer_edits
+                and public["Mô tả gốc"].strip() and claim_review.needs_review(body,public)):
+            # Verify before expanding. Never spend tokens padding an unsupported draft.
+            previous=body.model_copy(deep=True)
+            try:
+                reviewed,changes,pending=claim_review.review(body,public,edit)
+                claim_audit=dict(changes=changes,pending=pending)
+                if not changes and not pending:
+                    checked.update({f"{i}.{j}.{k}":p[a:b] for i,sec in enumerate(body.sections)
+                                    for j,p in enumerate(sec.paragraphs)
+                                    for k,(a,b) in enumerate(standard.sentence_spans(p))})
+                if changes or pending:
+                    notes=[f"Mục {r['section']+1} · {r['before'][:140]}" for r in pending]
+                    if len(changes)>8 or any("chưa thể sửa cả mục" in r["before"] for r in pending):
+                        # Only a saved article has an independent original on disk.
+                        if saved is not None:
+                            body=claim_review.reference(previous,public)
+                            claim_audit["reference"]=True
+                        notes.insert(0,"Nhiều câu thiếu nguồn. Giữ bản gốc để so sánh.")
+                    else:
+                        body=reviewed
+                    if notify:notify("Đối chiếu",f"{len(changes)} câu đề xuất sửa · {len(pending)} cần xem lại")
+                    data=evaluate()
+                    report=audit(product,data["content"])
+                    n=report["main_words"]
+                    findings=evidence.inspect(data["content"])
+                    if notes:findings["verify"]=notes
+                    if changes and not notes:
+                        findings["verify"]=["Đã sửa câu thiếu nguồn. Kiểm tra lại trước khi duyệt."]
+                    history.append(dict(before=before,words=n,trimmed=removed,issues=list(findings)))
+                    best=((),body,data,{},n,findings)
+                    break
+            except Exception as exc:
+                body=previous
+                editor_error=edit_error(exc)
+                data=evaluate()
+                history.append(dict(before=before,words=n,trimmed=removed,issues=["verify"]))
+                best=((),body,data,{},n,{"verify":["Chưa xác minh được các câu nghi vấn."]})
+                break
+        if turn==0 and n<low and not defer_edits and (not first_pass or repairs) and (not columns or client is not None):
             # A bad edit, including an exhausted API budget, cannot erase the best draft.
             stages=["expand","supplement"] if n<700 and not columns else ["supplement","supplement"]
             if groq:stages=["supplement"]*2
+            if first_pass:stages=["supplement"]
             for stage in stages:
                 if n>=low:break
                 previous=body.model_copy(deep=True)
@@ -711,7 +785,7 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
                         body=previous
                 except Exception as exc:
                     body=previous
-                    editor_error=type(exc).__name__
+                    editor_error=edit_error(exc)
                     if notify:notify("Cần kiểm tra",f"Giữ bản {n} từ · {editor_error}")
                     break
         focus = body.focus_keyword
@@ -791,7 +865,7 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
                 fields[f"h{i}"]=section.heading
                 fields.update({f"{i}.{j}":v for j,v in enumerate(section.paragraphs)})
             fields.update({f"tag{i}":v for i,v in enumerate(body.keywords)})
-            if groq:
+            if not columns:
                 # Use stable positions within this assessment. Keep metadata as whole fields.
                 for key in tuple(fields):
                     if not re.fullmatch(r"\d+\.\d+",key):
@@ -802,15 +876,18 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
                         fields[sentence_id]=paragraph[start:end]
                         sentence_targets[sentence_id]=(key,start,end)
             changed={k:v for k,v in fields.items() if checked.get(k)!=v}
+            local_rejections={k for k,v in changed.items() if standard.unsupported_claim(v,standard.source_text(public))}
             if changed:
                 try:
-                    verification=stream(client,model,[source,json.dumps(changed,ensure_ascii=False,separators=(",",":"))],
-                        column_writer.VERIFY+" Nguồn đầu tiên là dữ kiện duy nhất. Chỉ trả ID có trong văn bản thứ hai. "
+                    ids={f"s{i}":k for i,k in enumerate(changed)} if groq else {k:k for k in changed}
+                    payload={i:changed[k] for i,k in ids.items()}
+                    verification=stream(client,model,[source,json.dumps(payload,ensure_ascii=False,separators=(",",":"))],
+                        column_writer.VERIFY+" Trả nguyên khóa từ JSON, giữ cả tiền tố chữ và số, không trả câu văn. Nguồn đầu tiên là dữ kiện duy nhất. Chỉ trả ID có trong văn bản thứ hai. "
                         "Không bác bỏ ví dụ giả định hoặc gợi ý so sánh nếu không thêm thuộc tính.",
                         fast_editor.Review,"verify",log,rate,"MINIMAL",notify=notify)
-                    rejected=set(verification.rejected)
-                    if rejected-changed.keys():
+                    if set(verification.rejected)-ids.keys():
                         raise ValueError("Mã đoạn không hợp lệ")
+                    rejected={ids[i] for i in verification.rejected}|local_rejections
                     checked.update({k:v for k,v in changed.items() if k not in rejected})
                     for k in sorted(rejected):
                         if k in sentence_targets:
@@ -820,23 +897,51 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
                     if rejected:
                         findings["verify"]=sorted(rejected)
                 except Exception as exc:
-                    editor_error=type(exc).__name__
+                    editor_error="AI trả mã đoạn không hợp lệ khi đối chiếu nguồn" if str(exc)=="Mã đoạn không hợp lệ" else edit_error(exc)
                     findings["verify"]=["Chưa đối chiếu được bản mới với nguồn"]
         history.append(dict(before=before,words=n,trimmed=removed,issues=list(todo)))
         quality=fast_editor.quality(report,findings,todo)
         if best is None or quality>=best[0]:
             best=(quality,body.model_copy(deep=True),data,dict(todo),n,findings)
         if n<low and not saved:break
+        if groq and n<low and saved:
+            findings["verify"]=["Chưa đối chiếu vì bài còn thiếu độ dài."]
+            break
         if editor_error and "verify" in findings:break
         if inline and turn==0:
             critical=any(passed is False and not label.startswith("GTIN")
                          for label,passed in report["checks"].items())
             critical=critical or bool(findings.keys()-{"source"})
             if not critical:break
+        if turn<repairs+int(inline) and groq and findings.get("verify") and set(findings["verify"])<=sentence_targets.keys():
+            cuts={}
+            for field in findings["verify"]:
+                key,start,end=sentence_targets[field]
+                cuts.setdefault(key,[]).append((start,end))
+            if n-sum(word_count(fields[k]) for k in findings["verify"])>=low+5:
+                for key,ranges in cuts.items():
+                    i,j=map(int,key.split("."))
+                    value=body.sections[i].paragraphs[j]
+                    for start,end in sorted(ranges,reverse=True):
+                        value=value[:start]+value[end:]
+                    body.sections[i].paragraphs[j]=" ".join(value.split())
+                continue
+        if groq and not findings and not editorial_issues(product,data) and set(todo)=={"seo_title"}:
+            break
         if not todo or turn==repairs+int(inline):
             break
         try:
-            patch = stream(client,model,[source,focus,json.dumps(todo,ensure_ascii=False,separators=(",",":"))],
+            batch=todo
+            if model.startswith("groq:"):
+                # Bound each JSON response. Re-evaluate remaining issues on the next pass.
+                batch={}
+                chars=0
+                for field in sorted(todo,key=lambda k:0 if k in sentence_targets else 1 if k in ("meta_description","short_description") else 2):
+                    size=len(str(todo[field][0]))
+                    if batch and (len(batch)>=8 or chars+size>1250):continue
+                    batch[field]=todo[field]
+                    chars+=size
+            patch = stream(client,model,[source,focus,json.dumps(batch,ensure_ascii=False,separators=(",",":"))],
                            "Đối chiếu theo nguồn đầu tiên. Giữ nguyên cụm chính trong phần có cụm. "
                            "Chỉ trả id và văn bản mới cho các trường cần sửa. "
                            "ID có ba phần là đúng một câu. Đổi câu thiếu căn cứ thành câu có nguồn hoặc lời khuyên trung lập. "
@@ -848,13 +953,14 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
             changes = {e.id:e.text.strip() for e in patch.edits}
             # Keep edits local and avoid shortening an otherwise complete article.
             # Accept a safe subset. Unresolved fields are checked again on the next pass.
-            changes={k:v for k,v in changes.items() if k in todo and v and not evidence.field_issues(k,v) and not unverified(v,source) and not re.search(r"[<>]|https?://|\{\{",v)}
+            changes={k:v for k,v in changes.items() if k in batch and v and not evidence.field_issues(k,v) and not unverified(v,source) and not re.search(r"[<>]|https?://|\{\{",v)}
             for field,valid in (("meta_description",lambda v:140<=len(v)<=155),
                                 ("short_description",lambda v:20<=len(v.split())<=49)):
                 if field in changes and (not valid(changes[field]) or focus.casefold() not in changes[field].casefold()):
                     del changes[field]
             if not changes:
-                raise ValueError("No valid patch fields")
+                editor_error="AI không trả bản sửa hợp lệ cho các mục đã yêu cầu."
+                break
             # Prefer verified sentence edits to a competing request to change a whole paragraph.
             # Apply right to left so the offsets of earlier sentences remain valid.
             localized={}
@@ -894,9 +1000,10 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
                 else:
                     setattr(body,field,value)
         except Exception as exc:
-            editor_error = type(exc).__name__
+            editor_error = edit_error(exc)
             break
     _,body,data,todo,n,findings=best
+    if claim_audit:data["claim_audit"]=claim_audit
     if editor_error:data["rewrite_error"]=editor_error
     final_checks=audit(product,data["content"])["checks"]
     for label,passed in final_checks.items():
@@ -909,6 +1016,14 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
     if column_verify_failed:
         findings["verify"]=["Chưa đối chiếu được bản nháp theo cột. Đã giữ bản xem trước."]
     data["fact_check"]=findings
+    if findings.get("verify"):
+        # Resolve IDs against the chosen snapshot, not the last attempted edit.
+        for index,ref in enumerate(findings["verify"]):
+            if re.fullmatch(r"\d+\.\d+\.\d+",ref):
+                i,j,k=map(int,ref.split("."))
+                value=body.sections[i].paragraphs[j]
+                start,end=standard.sentence_spans(value)[k]
+                findings["verify"][index]=f"Mục {i+1}, đoạn {j+1} · {value[start:end][:150]}"
     if findings:
         content=data["content"]
         content["requires_review"]=True
@@ -931,7 +1046,7 @@ Mỗi mục trả lời một câu hỏi riêng. Không nhắc lại bảng thô
         for issue in layout:
             if issue not in data["content"]["review_reason"]:
                 data["content"]["review_reason"]+=" "+issue
-    if not columns and isinstance(rate,BatchRate) and repairs==0 and (todo or findings or layout):
+    if not first_pass and not columns and isinstance(rate,BatchRate) and (repairs==0 or (groq and saved is not None)) and (todo or findings or layout):
         data["repair_body"]=body.model_dump()
     if groq:data["writer"]=groq_writer.VERSION
 

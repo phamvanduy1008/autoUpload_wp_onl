@@ -16,13 +16,26 @@ FREE_MODELS = ("google/gemma-4-31b-it:free","z-ai/glm-5.3:free","openrouter/free
 
 
 def settings(profile):
-    return dict(provider="gemini",groq=MODELS[0],openrouter=FREE_MODELS[0],
-                free=False,backup=True,cross=False) | profile.get("ai",{})
+    cfg=dict(provider="gemini",groq=MODELS[0],openrouter=FREE_MODELS[0],
+                free=False,groq_free=False,backup=True,cross=False) | profile.get("ai",{})
+    if cfg["groq_free"]:
+        cfg.update(provider="groq",free=True,backup=True,cross=False)
+    return cfg
+
+
+def free_provider(profile):
+    cfg=settings(profile)
+    return "groq" if cfg["groq_free"] else "openrouter" if cfg["free"] else ""
+
+
+def allowed(provider,free):
+    # True was the original OpenRouter-only flag.
+    return not free or provider==("openrouter" if free is True else free)
 
 
 def order(profile,available):
     cfg=settings(profile)
-    primary="openrouter" if cfg["free"] else cfg["provider"]
+    primary=free_provider(profile) or cfg["provider"]
     providers=[primary]
     if cfg["backup"] and cfg["cross"] and not cfg["free"]:
         providers.extend(p for p in ("groq","openrouter","gemini") if p!=primary and p in available)
@@ -52,7 +65,7 @@ async def complete(route,key,parts,prompt,schema,limit,free,transport=None,emit=
     provider,_,name=route.partition(":")
     if provider not in URL or name not in (FREE_MODELS if provider=="openrouter" else MODELS):
         raise ValueError("Model API không hợp lệ.")
-    if free and provider!="openrouter":raise ValueError("Chỉ miễn phí · đã chặn model.")
+    if not allowed(provider,free):raise ValueError("Chỉ miễn phí · đã chặn model.")
     if not key:raise ValueError("Thiếu khóa "+provider)
     data=[p if isinstance(p,str) else getattr(p,"text",None) for p in parts]
     text="\n".join(filter(None,data))
@@ -98,6 +111,10 @@ async def complete(route,key,parts,prompt,schema,limit,free,transport=None,emit=
         except (KeyError,TypeError,ValueError):code=502
     reason,wait=observe(route,key,r,code,error)
     if not r.is_success or error:
+        if provider=="groq" and code==400 and isinstance(error,dict):
+            if error.get("code")=="json_validate_failed":
+                raise InvalidModelOutput("Groq · HTTP 400 · Model trả JSON không hợp lệ.")
+            reason="Yêu cầu bị từ chối. Kiểm tra tham số và độ dài dữ liệu."
         raise AIError(code,f"{route} · HTTP {code} · {reason}".rstrip(" ·"),wait)
     try:
         choice=body["choices"][0]
@@ -108,7 +125,10 @@ async def complete(route,key,parts,prompt,schema,limit,free,transport=None,emit=
         if not raw or choice.get("finish_reason")=="length":
             raise ValueError()
     except (KeyError,ValueError,TypeError,IndexError):
-        raise InvalidModelOutput(provider+" · Phản hồi trống hoặc bị cắt.") from None
+        error=InvalidModelOutput(provider+" · Phản hồi trống hoặc bị cắt do giới hạn đầu ra.")
+        if isinstance(body,dict) and isinstance(body.get("usage"),dict):
+            error.usage=body["usage"]
+        raise error from None
     return SimpleNamespace(text=raw,model_version=body.get("model") or route,usage_metadata=SimpleNamespace(
         prompt_token_count=usage.get("prompt_tokens",0),candidates_token_count=tokens-thinking,
         thoughts_token_count=thinking,total_token_count=usage.get("total_tokens",0)))
@@ -140,13 +160,13 @@ async def read_events(response,emit):
 class Writer:
     def __init__(self,primary,fallback):
         from auto_upload import channels,automation
-        self.free=settings(channels.active or {})["free"]
+        self.free=free_provider(channels.active or {})
         self.routes=model_order(primary,fallback)
         self.keys={}
         self.gemini=None
         for route in self.routes:
             provider=route.partition(":")[0] if ":" in route else "gemini"
-            if self.free and provider!="openrouter":raise ValueError("Model bị chặn trong chế độ miễn phí.")
+            if not allowed(provider,self.free):raise ValueError("Model bị chặn trong chế độ miễn phí.")
             if provider not in self.keys:
                 self.keys[provider]=automation.secret(provider,KEY[provider])
         if "gemini" in self.keys:

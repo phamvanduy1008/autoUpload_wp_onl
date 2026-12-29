@@ -261,6 +261,23 @@ def targets(content,problem):
     return fields,spans
 
 
+def scoped_edits(fields,proposals):
+    """Ignore unrelated fields, never infer a target from the order of edits."""
+    accepted={}
+    conflicts=set()
+    for edit in proposals:
+        key=edit.id.strip()
+        if key not in fields and key.isdecimal() and "part"+key in fields:
+            key="part"+key
+        text=edit.text.strip()
+        if key not in fields or not text or re.search(r"<|>|\{\{|https?://",text,re.I):
+            continue
+        if key in accepted and accepted[key]!=text:
+            conflicts.add(key)
+        accepted[key]=text
+    return {k:v for k,v in accepted.items() if k not in conflicts and v!=fields[k].strip()}
+
+
 def patch_article(path,product,row,client,rate,model,fallback,notify):
     import json
     from copy import deepcopy
@@ -288,11 +305,12 @@ def patch_article(path,product,row,client,rate,model,fallback,notify):
     from auto_upload.content.editorial_standard import RULES, VERSION
     instruction=(RULES+"\nChỉ sửa các trường được gửi, trả id và văn bản thuần tiếng Việt. Không thêm dữ kiện. "
                  "Giữ nguyên độ dài nếu không yêu cầu thay đổi. Không thêm URL, HTML. "+problem["text"]+". "+problem["action"]+notes)
+    instruction+=" Chỉ dùng các id sau, giữ nguyên chữ và số: "+", ".join(fields)+". Không trả các mục không thay đổi."
     patch=stream(client,model,[source,c["focus_keyword"],json.dumps(fields,ensure_ascii=False)],
                  instruction,Patches,"patch",log,rate,notify=notify)
-    edits={e.id:e.text.strip() for e in patch.edits}
-    if not edits or any(k not in fields or not v or re.search(r"<|>|\{\{|https?://",v,re.I) for k,v in edits.items()):
-        raise ValueError("Đề xuất khác phạm vi. Đã giữ bài hiện tại.")
+    edits=scoped_edits(fields,patch.edits)
+    if not edits:
+        return "Cần kiểm tra · AI chưa sửa đúng mục “"+problem["text"]+"”. Đã giữ bài. Mở Sửa bài để chỉnh trực tiếp."
     html=c["content_html"]
     for key,value in sorted(edits.items(),key=lambda kv:spans.get(kv[0],(-1,))[0],reverse=True):
         if key in spans:

@@ -44,7 +44,8 @@ Thumbs.db
 /docs/images/
 
 # Local tests and generated review artifacts
-/tests/
+/tests/*
+!/tests/*.py
 /reports/
 /docs/previews/
 

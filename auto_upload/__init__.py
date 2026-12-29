@@ -6,6 +6,10 @@ from pathlib import Path
 ROOT = (Path(os.environ["CATALOGUE_WORKSPACE"]).resolve() if os.getenv("CATALOGUE_WORKSPACE")
         else Path(sys.executable).resolve().parent if getattr(sys,"frozen",False)
         else Path(__file__).resolve().parent.parent)
+if getattr(sys,"frozen",False) and not os.getenv("CATALOGUE_WORKSPACE") and (ROOT/"installed.flag").is_file():
+    ROOT = ROOT.parent.parent / "workspace"
+    ROOT.mkdir(parents=True,exist_ok=True)
+    os.environ["CATALOGUE_WORKSPACE"]=str(ROOT)
 HOME = ROOT / "automation_data"
 ENV_FILE = ROOT / ".env"
 

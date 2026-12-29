@@ -73,9 +73,6 @@ class ProjectPicker(QWidget):
         bar.addWidget(self.combo,1)
         manage=QPushButton("Quản lý")
         menu=QMenu(manage)
-        from auto_upload.ui.transfer_dialog import transfer
-        menu.addAction("Nhập dự án (.zip)",lambda:transfer(manager,True))
-        self.export_zip=menu.addAction("Xuất dự án (.zip)",lambda:transfer(manager,False))
         menu.addAction("Mở thư mục đã cắt",manager.choose_folder)
         menu.addSeparator()
         self.rename=menu.addAction("Đổi tên",manager.rename_project)
@@ -85,8 +82,13 @@ class ProjectPicker(QWidget):
         menu.addSeparator()
         self.archive=menu.addAction("Lưu trữ",manager.archive_project)
         manage.setMenu(menu)
+        bar.addWidget(action("Cloud Project",self.open_cloud))
         bar.addWidget(manage)
         bar.addWidget(action("+ Tạo dự án",manager.new_project,"primary"))
+
+    def open_cloud(self):
+        self.manager.page(4)
+        self.manager.channel_panel.group.button(3).click()
 
     def choose(self,i):
         if i>=0:self.selected.emit(self.combo.itemData(i))
@@ -105,7 +107,7 @@ class ProjectPicker(QWidget):
         self.archive.setEnabled(bool(project))
         self.archive.setText("Khôi phục" if project and project.get("archived") else "Lưu trữ")
         self.combo.setToolTip(str(Path(project["index"]).parent) if project else "Chọn dự án")
-        for w in (self.rename,self.open,self.refresh,self.progress,self.export_zip):w.setEnabled(bool(project))
+        for w in (self.rename,self.open,self.refresh,self.progress):w.setEnabled(bool(project))
 
 
 class FolderFiles(QWidget):

@@ -88,6 +88,22 @@ def repair_search(body, public, evidence, word_range):
         candidates=[body.meta_description,body.short_description,body.introduction]
         for count in range(len(facts),1,-1):
             candidates.extend(". ".join((focus.rstrip("."),*group))+"." for group in combinations(facts,count))
+        # Describe what this particular article covers without inventing product properties.
+        name=public["Tên sản phẩm"].strip().rstrip(".")
+        labels=[label.lower() for label,values in public.get("Thông số",{}).items()
+                if values and 3<=len(label)<=30 and not re.search(r"giá|chiết khấu|doanh số|mã hàng",label,re.I)]
+        for size in range(min(len(labels),4),1,-1):
+            for group in combinations(labels[:8],size):
+                topics=", ".join(group[:-1])+" và "+group[-1]
+                for intro in (name,focus):
+                    if not contains(intro):continue
+                    for action in ("Tìm hiểu","Xem chi tiết","Đọc thêm về","Xem","Tham khảo thông tin về"):
+                        for end in (""," để đối chiếu với nhu cầu sử dụng của bạn"," trước khi chọn mua"," để chọn đúng phiên bản"," theo thông tin sản phẩm"):
+                            text=f"{intro}. {action} {topics}{end}."
+                            if 140<=len(text)<=155:candidates.append(text)
+        for sentence in re.split(r"(?<=[.!?])\s+",body.introduction+" "+body.short_description):
+            if not contains(sentence) and sentence.endswith((".","?","!")):
+                candidates.extend(f"{lead}. {sentence}" for lead in (name,focus))
         for field in missing:
             for text in candidates:
                 if metadata[field](text) and contains(text) and safe(field,text):
@@ -114,6 +130,41 @@ def repair_search(body, public, evidence, word_range):
                 break
         if needed==0:
             break
+    # Use the name in place of a generic noun, never introduce a new use or benefit.
+    for section in body.sections:
+        if needed<=0:break
+        if any(map(contains,section.paragraphs)):continue
+        for j,paragraph in enumerate(section.paragraphs):
+            updated=re.sub(r"\b(?:sản phẩm này|mẫu sản phẩm này|sản phẩm trên)\b",lambda _:focus,paragraph,count=1,flags=re.I)
+            delta=words(updated)-words(paragraph)
+            if updated!=paragraph and current+delta<=high and safe("content_html",updated):
+                section.paragraphs[j]=updated
+                needed-=1
+                current+=delta
+                break
+
+
+    # A shorter subject already present in the title can be expanded in place.
+    # Never replace a bare generic noun or an occurrence inside a longer sentence.
+    if needed>0 and contains(public["Tên sản phẩm"]):
+        parts=focus.split()
+        for section in body.sections[::2]+body.sections[1::2]:
+            if not needed:break
+            if any(map(contains,section.paragraphs)):continue
+            for j,paragraph in enumerate(section.paragraphs):
+                match=re.match(r"^(.+?)(?= (?:có|là|được|gồm|dùng|cung cấp|phù hợp)\b)",paragraph,re.I)
+                if not match:continue
+                subject=match[1]
+                if not 3<=len(subject.split())<len(parts):continue
+                if not re.search(r"(?<!\w)"+re.escape(subject)+r"(?!\w)",focus,re.I):continue
+                updated=focus[:1].upper()+focus[1:]+paragraph[len(subject):]
+                delta=words(updated)-words(paragraph)
+                if current+delta>high or words(re.split(r"[.!?]",updated,1)[0])>20:continue
+                if not safe("content_html",updated):continue
+                section.paragraphs[j]=updated
+                needed-=1
+                current+=delta
+                break
 
 
 def quality(report,findings,issues):

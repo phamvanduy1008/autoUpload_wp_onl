@@ -3,6 +3,7 @@ import asyncio
 import time
 
 from auto_upload.content.gemini_content import Rate
+from auto_upload.token_prices import zero_price
 
 
 class BudgetExpired(Exception):
@@ -41,9 +42,9 @@ class BatchRate(Rate):
         estimate=max(1,len(prompt.encode("utf8"))//3)
         limit=config.max_output_tokens
         if self.token_cap:limit=min(limit,self.token_cap-self.tokens-estimate)
-        if self.cost_cap:
+        if self.cost_cap and not zero_price(model):
             incoming,outgoing=self.prices.get(model,(0,0))
-            if min(incoming,outgoing)<=0:raise ValueError("Thiếu đơn giá trong Báo cáo cho "+model)
+            if min(incoming,outgoing)<=0:raise ValueError(f"{model} · Nhập đơn giá USD vào/ra trong Báo cáo → Chất lượng và chi phí AI.")
             limit=min(limit,int(((self.cost_cap-self.cost)*1e6-incoming*estimate)/outgoing))
         if limit<128:raise ValueError("Đã chạm giới hạn token hoặc chi phí của bài.")
         config.max_output_tokens=int(limit)
@@ -103,7 +104,11 @@ class BatchRate(Rate):
             if not stream:
                 return [await client.aio.models.generate_content(**kwargs)]
             chunks=await client.aio.models.generate_content_stream(**kwargs)
-            return [chunk async for chunk in chunks]
+            result=[]
+            async for chunk in chunks:
+                result.append(chunk)
+                if live and chunk.text:emit(chunk.text)
+            return result
         # Bound the whole stream, including intervals between partial chunks.
         async def guarded():
             task=asyncio.create_task(collect())

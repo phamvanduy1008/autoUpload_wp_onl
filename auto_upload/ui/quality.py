@@ -7,7 +7,7 @@ from auto_upload.content.fact_guard import Evidence
 from auto_upload.content.gemini_content import public_data
 from auto_upload.content.seo_checks import normalize_sections
 from PySide6.QtGui import QTextCharFormat,QColor
-from PySide6.QtWidgets import (QDialog,QVBoxLayout,QTableWidget,QTableWidgetItem,
+from PySide6.QtWidgets import (QDialog,QHBoxLayout,QVBoxLayout,QTableWidget,QTableWidgetItem,
     QLabel,QDoubleSpinBox,QAbstractItemView)
 
 
@@ -61,7 +61,7 @@ def snapshot(rows):
     saved=[r for r in rows if r.get("valid")]
     calls=[c for r in saved for c in r.get("calls",[]) if isinstance(c,dict)]
     return [("Bài đã lưu",len(saved)),("SEO từ 15/19",sum(int(r["score"].split("/")[0])>=15 for r in saved)),
-            ("Cần kiểm tra",sum(r.get("state")=="Cần kiểm tra" for r in saved)),
+            ("Cần xử lý",sum(r.get("state")=="Cần xử lý" for r in saved)),
             ("Lỗi viết gần nhất",sum(bool(r.get("error")) for r in rows)),
             ("Lượt API lỗi",sum(bool(c.get("error")) for c in calls)),
             ("Token",sum((r.get("usage") or {}).get("total") or 0 for r in saved))]
@@ -111,15 +111,23 @@ def model_report(parent):
     hint=QLabel("Chỉ tính bản hiện tại có nhật ký. Tỷ lệ thành công tính theo lượt gọi có ghi nhận. Nhập đơn giá USD / triệu token để ước tính, gồm token suy luận.")
     hint.setWordWrap(True)
     layout.addWidget(hint)
+    from auto_upload.token_prices import REFERENCE, prices_for, zero_price
+    from auto_upload.content.model_pool import model_order
     stats=metrics(parent.items)
+    models={model for _,model in stats}
+    for model in model_order(parent.model.currentText(),parent.fallbacks.text()):
+        if model not in models:
+            stats["Cấu hình AI",model]
+    hint.setText("USD / triệu token. Giá Groq tham khảo theo bảng giá công khai, có thể chỉnh. "
+                 "Đây là ước tính, không xác định gói Free hay số tiền thực thu.")
     table=QTableWidget(len(stats),9)
     table.setHorizontalHeaderLabels(["Nhóm","Model","Bài","SEO TB","Giây/bài","Lượt OK","USD vào","USD ra","Ước tính"])
     table.setEditTriggers(QAbstractItemView.NoEditTriggers)
     layout.addWidget(table)
     table.verticalHeader().setDefaultSectionSize(50)
-    total=QLabel()
-    total.setObjectName("sectionTitle")
-    layout.addWidget(total)
+    summary_cost=QLabel()
+    summary_cost.setObjectName("sectionTitle")
+    layout.addWidget(summary_cost)
     boxes={}
     def refresh(_=None):
         aggregate=0
@@ -127,10 +135,13 @@ def model_report(parent):
         for i,((_,model),counts) in enumerate(stats.items()):
             rates=[b.value() for b in boxes[model][:2]]
             cost=sum(a*b for a,b in zip(counts[5:],rates))/1e6
+            if zero_price(model):
+                table.setItem(i,8,QTableWidgetItem("Miễn phí"))
+                continue
             if all(rates) and sum(counts[5:]):aggregate+=cost
             elif counts[3] or counts[0]:missing.add(model)
             table.setItem(i,8,QTableWidgetItem(f"${cost:.5f}" if all(rates) and sum(counts[5:]) else "—"))
-        total.setText(f"Chi phí đã tính · ${aggregate:.5f} USD"+(f"   ·   {len(missing)} model thiếu đơn giá hoặc token" if missing else ""))
+        summary_cost.setText(f"Ước tính theo đơn giá · ${aggregate:.5f} USD"+(f"   ·   {len(missing)} model thiếu đơn giá hoặc token" if missing else ""))
     for i,((group,model),(n,score,seconds,total,ok,_,__)) in enumerate(stats.items()):
         for j,value in enumerate((group,model,str(n),f"{score/n:.1f}/19" if n else "—",
             f"{seconds/n:.1f}" if n else "—",f"{ok}/{total} · {ok/total:.0%}" if total else "—")):
@@ -142,7 +153,10 @@ def model_report(parent):
             spin.setDecimals(4)
             spin.setRange(0,99999)
             key=f"tokenPrices/{model}/{j}"
-            spin.setValue(float(parent.settings.value(key,0) or 0))
+            spin.setValue(prices_for(parent.settings,model)[j-6])
+            spin.setEnabled(not zero_price(model))
+            if model in REFERENCE:
+                spin.setToolTip(f"Giá Groq tham khảo · {REFERENCE[model][j-6]:g} USD / triệu token")
             boxes.setdefault(model,[]).append(spin)
             def sync(value,key=key,j=j,model=model):
                 parent.settings.setValue(key,value)
@@ -154,6 +168,6 @@ def model_report(parent):
             spin.valueChanged.connect(sync)
             table.setCellWidget(i,j,spin)
     table.setColumnWidth(0,185)
-    table.setColumnWidth(1,185)
+    table.setColumnWidth(1,235)
     refresh()
     dialog.exec()

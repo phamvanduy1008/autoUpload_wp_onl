@@ -186,7 +186,8 @@ class PdfPane(QWidget):
         self.cut.setVisible(not imported)
         if imported:
             note = "  ·  PDF gốc trong thư mục dự án" if (root/"original.pdf").is_file() else ""
-            self.info.setText(f"Đã nhập từ ZIP  ·  {len(self.rows)} sản phẩm{note}")
+            origin = "Cloud Project" if json.loads((root/"project.json").read_text("utf8")).get("cloud") else "ZIP"
+            self.info.setText(f"Đã nhập từ {origin}  ·  {len(self.rows)} sản phẩm{note}")
         elif self.project_root==root and (root/"source.pdf").is_file():
             self.load(root/"source.pdf")
             if self.rows:

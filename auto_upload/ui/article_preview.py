@@ -40,6 +40,9 @@ def render_preview(path,ai=None,price_override=None,qt=False,store=None):
     if store is not None:
         from auto_upload.content.enrichment import related,related_html
         body+=related_html(related(product,store.site,store.product_links()))
+    if data.get("studio_profile"):
+        from auto_upload.content.studio_writer import display_html
+        body=display_html(body)
     price = (f"{price_override:,}".replace(",",".")+" đ" if price_override is not None
              else product.get("Giá bán lẻ đề xuất") or "Chưa có giá")
     article = f"""<small>CATALOGUE STUDIO &nbsp; / &nbsp; XEM TRƯỚC</small>
@@ -57,7 +60,8 @@ def render_preview(path,ai=None,price_override=None,qt=False,store=None):
                     for label,v in checks.items())
     note = escape(data["review_reason"]) if data["requires_review"] else ""
     if ai.get("editorial_blocks"):
-        note="Bản xem trước · "+escape(", ".join(ai["editorial_blocks"]))+"<br>"+note
+        from auto_upload.writing_state import display_blocks
+        note="Bản xem trước · "+escape(", ".join(display_blocks(ai["editorial_blocks"])))+"<br>"+note
     attempts = ai.get("attempts")
     count = len(attempts) if isinstance(attempts,list) else attempts if isinstance(attempts,int) else 1
     from auto_upload.content.gemini_content import slugify
@@ -71,7 +75,7 @@ def render_preview(path,ai=None,price_override=None,qt=False,store=None):
     <h2>Kiểm tra SEO trên máy</h2>
     <p><b style="color:#087553">{good} đạt</b> &nbsp; <b style="color:#b42d39">{bad} cần sửa</b>
     &nbsp; <b style="color:#9a6500">{pending} chờ Yoast</b></p>
-    <p>{info['main_words']} từ · {info['keyword_count']} lần dùng cụm chính</p>
+    <p>{info['main_words']} từ · Mục tiêu {info['word_range'][0]}–{info['word_range'][1]} · {info['keyword_count']} lần dùng cụm chính</p>
     <p style="color:#a4411c">{note}</p>
     <hr><p><b>{escape(data['focus_keyword'])}</b></p>
     <small>{escape(data['slug'])}</small>
@@ -81,10 +85,11 @@ def render_preview(path,ai=None,price_override=None,qt=False,store=None):
     <hr><h3>Chuẩn hóa SEO</h3>
     <p>Cụm chính · {phrase_words(data['focus_keyword'])} từ<br>
     Tiêu đề phụ chứa cụm chính · {info['headings_with_keyword']}/{info['heading_count']}
-    (mục tiêu {info['heading_target']})</p>
+    (mục tiêu {"2–4" if data.get("studio_profile") else info["heading_target"]})</p>
     <p><b>Product tags · {tags}/10</b><br>{escape(data["keywords_csv"])}</p>
     <small>Thẻ dự kiến trên máy. Kiểm tra lại trên WooCommerce sau khi lưu.</small>
     <hr><h3>Gợi ý từ khóa</h3>
+    <p>{escape(ai.get("intent") or "")}<br>{escape(", ".join(ai.get("semantic_keywords") or []))}</p>
     <p>Thương hiệu · {escape(terms["brand"] or "Chưa xác nhận")}</p>
     <p>Cụm liên quan · {escape(", ".join(terms["related"]) or "Chưa đủ dữ kiện")}</p>
     <p>Đồng nghĩa · {escape(", ".join(terms["synonyms"]) or "Chưa có")}</p>

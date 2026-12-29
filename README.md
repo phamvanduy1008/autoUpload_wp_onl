@@ -1,5 +1,24 @@
 # Catalogue trên Windows
 
+### Bản thử nghiệm Windows 1.0.0-rc.3
+
+Đóng gói trên Windows x64 bằng PowerShell sau khi cài các thư viện dự án và PyInstaller.
+
+```powershell
+.\tools\build_windows.ps1
+.\tools\package_windows.ps1
+```
+
+Chỉ gửi file `dist/CatalogueStudio-Setup-1.0.0-rc.3.exe` cho máy thử nghiệm. File chưa ký số. Bản cài cần .NET Framework 4.5 trở lên, không cần Python. Đóng app, mở Setup rồi khởi động từ shortcut Desktop. Dữ liệu bản cài ở `%LOCALAPPDATA%\CatalogueStudio\workspace`, tách khỏi repo. Muốn chuyển từ bản chạy trong repo, nạp cùng nguồn rồi đồng bộ hoặc khôi phục bản sao dự án. Khai báo kênh và khóa trên máy đích. Không gửi file .env.
+
+Các bản cập nhật cài vào thư mục phiên bản mới. Trước khi cập nhật, Setup tạo ZIP workspace nếu có automation_data. ZIP này có thể chứa thông tin riêng tư, không dùng để gửi khách. Giữ dung lượng trống cho bản sao và phiên bản mới. Kiểm tra cập nhật chỉ tra bản phát hành công khai trên GitHub khi bấm nút, không tự tải hay cài đặt.
+
+- [Thiết lập đồng bộ hai máy](supabase/README.md). Mặc định tắt. Dùng dự án thử nghiệm trước khi chuyển sang dữ liệu thật.
+- Mở **Cài đặt → Dữ liệu và bảo mật** để tìm bản sao hoặc khôi phục vào tên mới. Bản ZIP tự động trong `automation_data/backups/daily` có dữ liệu nội bộ, giá sỉ, lịch sử và ảnh. Không gửi các bản sao nội bộ cho khách.
+- Khi app mở và rảnh, mỗi ngày lưu một bản cho dự án đang chọn, giữ 7 bản gần nhất. PDF gốc, khóa truy cập và tệp cấu hình cần được giữ riêng. Bản sao trên cùng máy không giúp phục hồi khi hỏng ổ đĩa.
+- Chạy `python -B tools/test_release.py` để kiểm thử cô lập trên Windows với Python 3.11 và các thư viện trong requirements.txt.
+
+
 ## Chạy từ mã nguồn
 
 1. Cài Python 3.11 bản 64-bit trên Windows và kết nối Internet.
@@ -24,13 +43,11 @@ Tên dự án hiện dưới **Catalogue Studio** ở mọi tab. Khi đổi dự
 - **Quét lại** kiểm tra dữ liệu đã lưu. Sau khi ảnh đã được sao chép, muốn bổ sung ảnh từ nguồn cũ, hãy dùng **+ Upload ảnh**. Tệp trùng được bỏ qua.
 - **Quản lý → Mở thư mục dự án** mở thư mục đang dùng. Dự án mới lưu `project.json`, `metadata.json` và `progress.json` ngay trong thư mục này. Dự án cũ giữ nguyên vị trí. Sao lưu cả `output/` và `automation_data/` để giữ danh sách dự án, dữ liệu cũ, cài đặt và lịch sử đăng.
 
-## Bàn giao dự án bằng ZIP
+## Cloud Project
 
-- **Tổng quan → Quản lý → Xuất dự án (.zip)**. Gói mặc định gồm sản phẩm, giá lẻ, ảnh sản phẩm, nội dung AI hiện tại, SEO và trạng thái duyệt của kênh đang chọn. Với dự án ảnh, gói còn chứa các ảnh đang chờ và kết quả nghiên cứu. Tệp nằm trong thùng rác, phiên bản bài cũ, cấu hình đăng nhập và bản sao SQLite không được xuất.
-- Mặc định bỏ ảnh toàn dòng và các cột nội bộ. Các tiêu đề nhóm có điều kiện thương mại được đổi thành số nhóm. Chỉ bật **Dữ liệu nội bộ** và **Kèm PDF gốc** khi người nhận được phép xem giá sỉ. Kiểm tra cả phần chữ, hình ảnh và thông tin do người dùng tự nhập trước khi gửi.
-- Trên máy nhận, chọn kênh cần dùng trước khi nhập. Vào **Tổng quan → Quản lý → Nhập dự án (.zip)**, chọn ZIP trực tiếp, đặt tên chưa sử dụng và xác nhận. Chỉ giữ dấu duyệt từ người gửi tin cậy. Dấu duyệt được lưu theo kênh và nội dung bài. Khi đổi kênh, số bài đã duyệt có thể khác.
-- **Lịch sử đăng** là tùy chọn gồm ID, trạng thái gần nhất, lịch đã hẹn và liên kết theo SKU. Chỉ được nhập khi website khớp. Thông tin đã có ở máy nhận được ưu tiên. Nhập ZIP không gửi yêu cầu đăng bài. Trước khi đăng lên website đã có sản phẩm, hãy đồng bộ để đối chiếu trạng thái thực tế.
-- Bản nhận nằm tại `output/<tên mới>/`. Mở tab Sản phẩm để xem bài hoặc viết tiếp. Nếu gửi kèm PDF, bản gốc nằm tại `original.pdf`. Muốn cắt lại PDF, tạo dự án khác để giữ nguyên dữ liệu đã nhận. ZIP không mã hóa, hãy gửi qua kênh riêng.
+Xem [hướng dẫn Supabase](supabase/README.md). Máy A chọn **Tổng quan → Cloud Project → Gửi dự án lên cloud**. Máy B chọn cùng website rồi **Tìm dự án → Mở từ cloud**. Mỗi lần mở tạo thư mục mới. Sau lần đầu chỉ cần đồng bộ bài viết. Khi thay đổi dữ liệu nguồn hay ảnh, máy A cần gửi lại dự án, máy B mở lại vào thư mục mới.
+
+Trong **Cài đặt → Dữ liệu và bảo mật** có thể khôi phục bản sao cũ vào dự án mới. Đây là chức năng cứu dữ liệu. App giữ bản sao hằng ngày riêng, không gửi lên cloud. Tệp tạm gồm HTML xem trước do app tạo và cache có bản bài tương ứng trên máy. Dọn tự động khi app rảnh sau 7 ngày, có thể đổi thời hạn hoặc tắt. Bài chính, lịch sử, ảnh, bản viết dở và tệp chờ duyệt không bị dọn.
 
 ## Nhập PDF
 

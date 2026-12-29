@@ -26,7 +26,9 @@ vault = WinVaultKeyring()
 
 def secret(name, env):
     from auto_upload import channels
-    if channels.active and env in channels.AI_KEYS and channels.active.get("ai",{}).get("free") and env!="OPENROUTER_API_KEY":
+    from auto_upload.ai_routes import free_provider, KEY
+    restricted=free_provider(channels.active or {})
+    if restricted and env in channels.AI_KEYS and env!=KEY[restricted]:
         raise ValueError("Chỉ miễn phí · tính năng này cần nhà cung cấp khác.")
     if channels.active and channels.active.get("id") and env in (*channels.KEYS,*channels.AI_KEYS):
         value=vault.get_password(SERVICE,channels.credential_id(channels.active,env))
@@ -134,8 +136,7 @@ def save(path,product,data):
     write_record(target,data)
     from auto_upload.product_review import record
     record(path,product,data,stage="Tự sửa" if data.get("repair_status") else "Lưu bài")
-    from auto_upload.ui.article_preview import export
-    export(path)
+    # Desktop previews are rendered from the saved article on demand.
 
 
 def generate_response(client,model,contents,config):

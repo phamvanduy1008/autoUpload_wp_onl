@@ -153,6 +153,9 @@ class Publisher:
         body=titled_body(content["title"],body)
         from auto_upload.content.enrichment import related_html
         body = append_contact_footer(body+related_html(links))
+        if content.get("studio_profile"):
+            from auto_upload.content.studio_writer import display_html
+            body=display_html(body)
         slug = content["slug"]
         # The post identity must remain stable after a product rename.
         if not self.woo:
@@ -196,8 +199,8 @@ class Publisher:
     def product_tags(self,names,remote):
         route="wc/v3/products/tags"
         wanted={slugify(name):name for name in names}
-        if len(wanted)!=10 or "" in wanted:
-            raise ValueError("Cần đúng 10 thẻ sản phẩm có slug khác nhau")
+        if len(wanted)!=len(names) or len(names)>10 or "" in wanted:
+            raise ValueError("Cần tối đa 10 thẻ sản phẩm có slug khác nhau")
         found=self.request("GET",route,params={"slug":",".join(wanted),"per_page":100,"_fields":"id,slug"})
         ids={item["slug"]:item["id"] for item in found}
         for slug,name in wanted.items():
@@ -207,7 +210,7 @@ class Publisher:
                 if item.get("slug")!=slug:raise ValueError("Cần kiểm tra thẻ "+name)
                 ids[slug]=item["id"]
         result={ids[s] for s in wanted}
-        if len(result)!=10:raise ValueError("Trùng ID thẻ sản phẩm")
+        if len(result)!=len(wanted):raise ValueError("Trùng ID thẻ sản phẩm")
         result.update(item["id"] for item in (remote or {}).get("tags",[]))
         return sorted(result)
 
@@ -272,7 +275,7 @@ class Publisher:
             self.request("GET",prefix+f"categories/{category_id}",params={"_fields":"id"})
         elif category and not (remote and self.profile.get("existing_terms_only")):
             payload["categories"] = self.terms(prefix+"categories",[category])
-        if self.woo:
+        if self.woo and tags:
             payload["tags"]=self.product_tags(tags,remote)
         elif tags and not (remote and self.profile.get("existing_terms_only")):
             payload["tags"] = self.terms(prefix+"tags",tags)

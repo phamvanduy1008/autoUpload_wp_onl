@@ -25,6 +25,14 @@ MIN_WORDS = 1000
 MAX_WORDS = 1200
 
 
+def content_range(content):
+    profile=content.get("studio_profile") or ""
+    if re.fullmatch(r"v11-[0-4]",profile):
+        from .studio_writer import RANGES
+        return RANGES[int(profile[-1])]
+    return MIN_WORDS,MAX_WORDS
+
+
 def length_range(product):
     return MIN_WORDS, MAX_WORDS
 
@@ -45,6 +53,9 @@ def main_words(html):
 
 def require_length(content):
     words=main_words(content.get("content_html") or "")
+    if content.get("studio_profile") or 'class="studio-v11"' in (content.get("content_html") or ""):
+        if words<1:raise ValueError("Chưa có nội dung chính")
+        return words
     if words<MIN_WORDS:
         raise ValueError(f"Thân bài chỉ có {words}/1.000 từ. Cần viết lại hoặc bổ sung dữ kiện.")
     if words>MAX_WORDS:
@@ -54,6 +65,12 @@ def require_length(content):
 
 def editorial_issues(product, data, *, path=None):
     """Only count checks we can run locally; never manufacture a missing GTIN."""
+    if data["content"].get("studio_profile"):
+        from .studio_writer import issues
+        blocked=issues(product,data["content"])
+        for key,items in data.get("fact_check",{}).items():
+            if key!="source":blocked.extend(str(x) for x in items)
+        return list(dict.fromkeys(blocked))
     report = audit(product, data["content"])
     issues = [label for label,passed in report["checks"].items()
               if passed is False and not label.startswith("GTIN")]
@@ -95,16 +112,17 @@ def audit(product, data):
     h_count = sum(contains(h) for h in headings[1:])
     words = main_words(html)
     has_image = bool(product.get("Ảnh"))
-    low, high = length_range(product)
+    adaptive=bool(data.get("studio_profile"))
+    low,high=content_range(data) if adaptive else length_range(product)
     tests = {
         "ALT có nội dung": has_image and bool(plain(data["image_alt"])),
-        "Từ khóa trong ALT": has_image and contains(data["image_alt"]),
+        ("ALT mô tả ảnh" if adaptive else "Từ khóa trong ALT"): has_image and (bool(plain(data["image_alt"])) if adaptive else contains(data["image_alt"])),
         "Ảnh sản phẩm và ba vị trí ảnh": has_image and html.count("{{IMAGE_")==3,
         "Từ khóa trong giới thiệu": contains(intro),
         "Mật độ từ khóa theo Yoast": None,
-        "Phân bố từ khóa trong phần chính": distribution>=3,
+        "Phân bố từ khóa trong phần chính": distribution>=(min(3,len(sections)) if adaptive else 3),
         "Từ khóa đầu tiêu đề SEO": bool(key and seo.startswith(key) and contains(seo)),
-        "Độ dài cụm từ khóa": phrase_words(key)>=4,
+        ("Độ dài tiêu đề SEO" if adaptive else "Độ dài cụm từ khóa"): (50<=len(data["seo_title"])<=60 if adaptive else phrase_words(key)>=4),
         "Từ khóa trong mô tả meta": contains(meta),
         "Độ dài mô tả meta": 140<=len(meta)<=155,
         "Từ khóa đã dùng trên website": None,
@@ -112,7 +130,7 @@ def audit(product, data):
         "GTIN có nguồn và đúng số kiểm tra": bool(gtin(product)),
         "SKU": bool(product.get("Mã sản phẩm")),
         "Từ khóa trong slug": len(slug & terms)>len(terms)/2,
-        "Từ khóa trong tiêu đề phụ": 3<=heading_count<=6 and h_count==target,
+        "Từ khóa trong tiêu đề phụ": 3<=heading_count<=6 and (2<=h_count<=4 if adaptive else h_count==target),
         "Độ dài nội dung chính": low<=words<=high,
         "Tên sản phẩm chứa từ khóa": contains(data["title"]),
         "Chiều rộng tiêu đề SEO theo Yoast": None,

@@ -46,7 +46,8 @@ class Content(BaseModel):
     meta_description: str = Field(min_length=1)
     short_description: str = Field(min_length=1)
     content_html: str = Field(min_length=1)
-    keywords: list[str] = Field(min_length=10,max_length=10)
+    keywords: list[str] = Field(max_length=10)
+    studio_profile: str | None = Field(default=None,pattern=r"^v11-[0-4]$")
     keywords_csv: str
     image_alt: str = Field(min_length=1)
     image_title: str
@@ -71,6 +72,8 @@ def check_public(value):
 
 def validate(text):
     data = Content.model_validate_json(text).model_dump()
+    adaptive=bool(data.get("studio_profile"))
+    if not adaptive:data.pop("studio_profile",None)
     data["content_html"] = clean_html(data["content_html"])
     if not re.sub(r"<[^>]*>","",data["content_html"]).strip():
         raise ValueError("HTML trống sau khi lọc")
@@ -101,8 +104,8 @@ def validate(text):
     if any(not data[k].strip() for k in ("focus_keyword","seo_title","meta_description","short_description","image_alt")):
         raise ValueError("Thiếu dữ liệu SEO sau khi lọc")
     keywords = [word.strip() for word in data["keywords"]]
-    if len({word.casefold() for word in keywords})!=10 or any(not word or "," in word for word in keywords):
-        raise ValueError("Cần đúng 10 từ khóa khác nhau")
+    if len({word.casefold() for word in keywords})!=(len(keywords) if adaptive else 10) or any(not word or "," in word for word in keywords):
+        raise ValueError("Thẻ sản phẩm không hợp lệ hoặc trùng nhau" if adaptive else "Cần đúng 10 từ khóa khác nhau")
     data["keywords"] = keywords
     data["keywords_csv"] = ", ".join(keywords)
     html = data["content_html"]
@@ -123,10 +126,10 @@ def validate(text):
         main = re.sub(r"<h4>.*?</h4>|\{\{IMAGE_\d+\}\}"," ", " ".join(sections[1:]),flags=re.S)
         from auto_upload.content.seo_checks import main_words,MIN_WORDS,MAX_WORDS
         words=main_words(html)
-        if not MIN_WORDS<=words<=MAX_WORDS:
+        if not adaptive and not MIN_WORDS<=words<=MAX_WORDS:
             issues.append(f"Nội dung chính hiện có {words} từ. Cần kiểm tra dữ liệu nguồn và viết đủ 1.000–1.200 từ có căn cứ.")
         sentences = re.split(r"(?<=[.!?…])\s+|</(?:p|li|h4)>|<br\s*/?>",main)
-        if any(len(re.findall(r"\w+",unescape(re.sub(r"<[^>]*>"," ",s))))>20 for s in sentences):
+        if not adaptive and any(len(re.findall(r"\w+",unescape(re.sub(r"<[^>]*>"," ",s))))>20 for s in sentences):
             issues.append("Có câu trên 20 từ")
     if issues:
         note = " ".join(issues)

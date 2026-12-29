@@ -67,10 +67,10 @@ class StatusBadge(QStyledItemDelegate):
         text=index.data() or ""
         palette=colors()
         tone=index.data(Qt.UserRole) or {
-            "Chờ duyệt":"purple","Cần kiểm tra":"amber","Trùng SKU":"red",
+            "Chờ duyệt":"cyan","Cần xử lý":"amber","Cần kiểm tra":"amber","Trùng SKU":"red",
             "Lỗi":"red","Đã duyệt":"green","Đã đăng":"green","Đã hẹn":"blue","Hoàn tất":"green",
-            "Đang viết…":"blue","Đang đối chiếu":"blue","Đang sửa":"blue","Đang thử lại":"amber",
-            "Chờ viết":"neutral","Chờ model":"amber","Chờ tiếp tục":"amber","Chờ sửa":"purple",
+            "Đang viết…":"blue","Đang đối chiếu":"blue","Đang sửa":"purple","Đang viết":"blue","Đang thử lại":"amber",
+            "Chờ viết":"cyan","Chờ model":"amber","Chờ tiếp tục":"amber","Chờ sửa":"purple",
             "Chờ bổ sung":"amber","Bản nháp":"cyan","Chưa viết":"neutral",
         }.get(text,"cyan")
         opt=QStyleOptionViewItem(option)
@@ -112,7 +112,7 @@ QMainWindow, QDialog, QMessageBox { background: $bg; }
 QLabel { background: transparent; }
 QLabel#headerTitle { font-size: 23px; font-weight: 600; color: $text; }
 QLabel#headerSub { color: $muted; font-size: 12px; padding-top: 4px; }
-QLabel#brandMark { background: #4e66e8; color: white; border-radius: 12px; }
+QLabel#brandMark { background: transparent; border: none; padding: 0; }
 QWidget#navigation { background:$surface; border-right:1px solid $border; }
 QMenu {background:$surface; color:$text; padding:5px; border:1px solid $border;}
 QMenu::item {padding:7px 24px 7px 12px; border-radius:5px;}

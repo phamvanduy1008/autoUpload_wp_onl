@@ -195,7 +195,7 @@ class ChannelPanel(QWidget):
         self.pages=QStackedWidget()
         layout.addWidget(self.pages)
         self.group=QButtonGroup(self)
-        for i,title in enumerate(("WordPress & WooCommerce","AI viết bài","Dữ liệu và bảo mật")):
+        for i,title in enumerate(("WordPress & WooCommerce","AI viết bài","Dữ liệu và bảo mật","Đồng bộ")):
             button=QPushButton(title)
             button.setObjectName("importTab")
             button.setCheckable(True)
@@ -244,10 +244,26 @@ class ChannelPanel(QWidget):
         row.addWidget(btn("Kiểm tra dự án",manager.verify_project))
         row.addWidget(btn("Mở sao lưu",lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(HOME/"backups")))))
         row.addWidget(btn("Sao lưu cơ sở dữ liệu",manager.backup_databases))
+        from auto_upload.ui.transfer_dialog import restore_project
+        row.addWidget(btn("Khôi phục bản sao",lambda:restore_project(manager)))
         self.move=btn("Chuyển khóa .env vào Windows",manager.move_credentials)
         row.addWidget(self.move)
         row.addStretch()
         layout.addWidget(QLabel("Giờ Việt Nam · UTC+7    /    AI tối đa 10 yêu cầu/phút    /    Website 15 yêu cầu/phút"))
+        from auto_upload.ui.cleanup_panel import CleanupPanel
+        self.cleanup = CleanupPanel(manager)
+        layout.addWidget(self.cleanup)
+        from auto_upload.ui.cloud_panel import CloudPanel
+        self.cloud = CloudPanel(manager)
+        self.pages.addWidget(self.cloud)
+        from auto_upload.ui.release import VERSION, diagnostics, update
+        version=QHBoxLayout()
+        version.addWidget(QLabel("Catalogue Studio "+VERSION))
+        version.addStretch()
+        version.addWidget(btn("Kiểm tra cập nhật",lambda:update(self)))
+        version.addWidget(btn("Xuất chẩn đoán",lambda:diagnostics(self)))
+        layout.addLayout(version)
+        self.pages.currentChanged.connect(lambda i: self.cloud.refresh() if i == 3 else None)
         layout.addStretch()
         self.refresh()
 
@@ -273,6 +289,7 @@ class ChannelPanel(QWidget):
         m=self.manager
         p=m.channels.items[m.channels.current]
         m.site=m.store.site=p["url"]
+        self.cloud.refresh()
         m.user=p["user"]
         m.woo_categories=[]
         m.selected.clear()
@@ -321,7 +338,12 @@ class ChannelPanel(QWidget):
         product_button=getattr(self.manager,"write_ai_button",None)
         if isinstance(product_button,QPushButton):self.bind_quick_ai(product_button)
         self.only=QCheckBox("Chỉ miễn phí")
+        self.free_source=QComboBox()
+        self.free_source.addItem("OpenRouter Free","openrouter")
+        self.free_source.addItem("Groq Free","groq")
+        self.free_source.currentIndexChanged.connect(self.update_plan)
         top.addWidget(self.only)
+        top.addWidget(self.free_source)
         box.addLayout(top)
         grid=QGridLayout()
         grid.setColumnStretch(1,4)
@@ -417,7 +439,7 @@ class ChannelPanel(QWidget):
             setattr(self,key,field)
             field.valueChanged.connect(lambda value,k=key:self.manager.settings.setValue(k,value))
             budget.addWidget(field,1)
-        help_budget=QLabel("Tự lưu cho lượt sau. Ước tính đầu vào trước mỗi lần gọi, không đảm bảo hóa đơn. Khi bật USD, cần nhập đơn giá ở Báo cáo → Chất lượng và chi phí AI.")
+        self.help_budget=help_budget=QLabel("Paid · Ngưỡng USD là ước tính theo giá token. Xem và chỉnh giá tại Báo cáo → Chất lượng và chi phí AI.")
         help_budget.setWordWrap(True)
         box.addWidget(help_budget)
         self.timer=QTimer(self)
@@ -448,7 +470,7 @@ class ChannelPanel(QWidget):
             title="Qwen 3.8 27B" if model==ai.QWEN_GROQ else model.split("/")[-1].upper()
             if info:title+="   ·   Cập nhật "+quota.clock(info["at"])
             text=quota.summary(info)
-            if not info and self.only.isChecked():text="Chỉ miễn phí đang khóa Groq. Chưa có số dư."
+            if not info and self.restricted()=="openrouter":text="Chỉ miễn phí đang khóa Groq. Chưa có số dư."
             elif not key:text="Chưa có khóa Groq."
             card.setText(title+"\n"+text)
 
@@ -469,6 +491,7 @@ class ChannelPanel(QWidget):
         self.gem_backup.setText(p["fallback"])
         for name in ai.URL:self.models[name].setCurrentText(cfg[name])
         for b in self.primary.buttons():b.setChecked(b.property("provider")==cfg["provider"])
+        self.free_source.setCurrentIndex(int(cfg["groq_free"]))
         self.only.setChecked(cfg["free"])
         self.backup.setChecked(cfg["backup"])
         self.cross.setChecked(cfg["cross"])
@@ -478,8 +501,11 @@ class ChannelPanel(QWidget):
         self.refresh_quota()
         self.result.setText("Đang dùng · "+self.manager.model.currentText())
 
+    def restricted(self):
+        return self.free_source.currentData() if self.only.isChecked() else ""
+
     def draft(self):
-        cfg=dict(provider=self.primary.checkedButton().property("provider"),
+        cfg=dict(groq_free=self.restricted()=="groq",provider=self.primary.checkedButton().property("provider"),
                  backup=self.backup.isChecked(),cross=self.cross.isChecked() and not self.only.isChecked() and self.backup.isChecked(),
                  free=self.only.isChecked(),**{k:self.models[k].currentText() for k in ai.URL})
         return dict(ai=cfg,model=self.models["gemini"].currentText().strip(),fallback=self.gem_backup.text().strip())
@@ -513,11 +539,11 @@ class ChannelPanel(QWidget):
     def fill_ai_menu(self,menu):
         menu.clear()
         profile=self.saved_profile()
-        free=ai.settings(profile)["free"]
+        free=ai.free_provider(profile)
         current=self.manager.model.currentText()
         for provider,caption in PROVIDER_NAMES.items():
             group=menu.addMenu(caption)
-            if free and provider!="openrouter":
+            if free and provider!=free:
                 group.setEnabled(False)
                 group.addAction("Đang bật Chỉ miễn phí").setEnabled(False)
                 continue
@@ -539,7 +565,7 @@ class ChannelPanel(QWidget):
         manager=self.manager
         profile=self.saved_profile()
         config=ai.settings(profile)
-        if (config["free"] and provider!="openrouter") or provider not in self.known:return
+        if not ai.allowed(provider,ai.free_provider(profile)) or provider not in self.known:return
         previous=self.manager.model.currentText()
         route=model if provider=="gemini" else provider+":"+model
         if previous==route:return
@@ -572,7 +598,7 @@ class ChannelPanel(QWidget):
         m.model.clear()
         m.model.addItem(primary)
         m.fallbacks.setText(",".join(routes[1:]))
-        self.active_ai.setText("AI đang dùng · "+(self.route_label(primary) or "Chưa cấu hình"))
+        self.active_ai.setText(("Groq Free · " if ai.free_provider(self.saved_profile())=="groq" else "AI đang dùng · ")+(self.route_label(primary) or "Chưa cấu hình"))
         self.update_use_buttons()
         product_button=getattr(m,"write_ai_button",None)
         if isinstance(product_button,QPushButton):
@@ -582,25 +608,31 @@ class ChannelPanel(QWidget):
 
     def update_use_buttons(self):
         active=self.manager.model.currentText()
-        free=self.only.isChecked()
-        saved_free=ai.settings(self.saved_profile())["free"]
+        free=self.restricted()
+        saved_free=ai.free_provider(self.saved_profile())
         for provider,button in self.use_ai.items():
             model=self.models[provider].currentText().strip()
             route=model if provider=="gemini" else provider+":"+model
             using=(route==active and bool(model) and not self.keys[provider].text().strip()
                    and free==saved_free)
             button.setText("Đang dùng" if using else "Sử dụng AI này")
-            button.setEnabled(not using and (not free or provider=="openrouter"))
+            button.setEnabled(not using and (not free or provider==free))
 
     def update_plan(self,*_):
         if getattr(self,"loading",True):return
-        free=self.only.isChecked()
+        free=self.restricted()
         self.refresh_quota()
         for b in self.primary.buttons():
             p=b.property("provider")
-            enabled=not free or p=="openrouter"
+            enabled=not free or p==free
             if free and enabled:b.setChecked(True)
             for w in (b,self.models[p],self.keys[p],self.tests[p]):w.setEnabled(enabled)
+        self.only.setText("Chỉ miễn phí" if free else "Chỉ miễn phí · đang tắt (Paid)")
+        self.free_source.setVisible(bool(free))
+        self.costCap.setVisible(not free)
+        self.help_budget.setVisible(not free)
+        self.backup.setEnabled(free!="groq")
+        if free=="groq":self.backup.setChecked(True)
         if free:self.cross.setChecked(False)
         self.cross.setEnabled(not free and self.backup.isChecked())
         self.gem_backup.setEnabled(not free and self.backup.isChecked())
@@ -613,7 +645,8 @@ class ChannelPanel(QWidget):
             prefix="Chưa lưu · Thứ tự sau khi lưu" if changed else "Thứ tự viết"
             self.plan.setText(prefix+"   ·   "+"   →   ".join(labels))
         except ValueError as exc:self.plan.setText(str(exc))
-        self.help.setText("Chỉ model miễn phí của OpenRouter với giá tối đa 0. Tạm khóa Gemini, tra cứu ảnh và Groq. Hết lượt thì dừng." if free else
+        self.help.setText("Groq Free · Dùng key thuộc gói Free của Groq. Không áp ngưỡng USD. Hết cả 3 model, giữ app mở để tự tiếp tục. Khóa các AI khác." if free=="groq" else
+            "Chỉ model miễn phí của OpenRouter với giá tối đa 0. Tạm khóa Gemini, tra cứu ảnh và Groq. Hết lượt thì dừng." if free else
             "Test AI gửi một câu ngắn. Groq và Gemini có thể tính phí theo tài khoản. Ảnh và tra cứu chỉ dùng Gemini. Groq và OpenRouter nhận văn bản.")
         self.update_use_buttons()
         self.result.setText("Test AI chỉ kiểm tra dòng được chọn. “Sử dụng AI này” lưu cả cấu hình AI của kênh.")
@@ -621,20 +654,20 @@ class ChannelPanel(QWidget):
     def check_ai(self,p):
         route=self.models[p].currentText().strip()
         if p!="gemini":route=p+":"+route
-        free=self.only.isChecked()
-        if free and p!="openrouter":return
+        free=self.restricted()
+        if free and p!=free:return
         if p=="gemini" and not ai.google_model(route):
             return self.result.setText("Kiểm tra tên model Gemini hoặc Gemma.")
         try:key=self.keys[p].text().strip() or ai.saved_key(p)
         except Exception:return self.result.setText("Không đọc được Windows Credential Manager.")
         if not key:return self.result.setText("Nhập API key trước khi test.")
-        self.probe(self,self.result,lambda:ai.probe_ai(route,key,free))
+        self.probe(self,self.result,lambda:ai.probe_ai(route,key,free or False))
 
     def save_ai(self,provider=None):
         if not self.manager.free():return
         d=self.draft()
         if provider is not None:
-            if d["ai"]["free"] and provider!="openrouter":return
+            if not ai.allowed(provider,self.restricted()):return
             d["ai"]["provider"]=provider
         try:
             self.routes(d)
@@ -643,7 +676,7 @@ class ChannelPanel(QWidget):
                 raise ValueError("Nhập khóa cho nhà cung cấp ưu tiên.")
             if not d["model"]:raise ValueError("Giữ lại model Gemini để dùng cho ảnh.")
             self.manager.channels.save_ai(d["ai"],d["model"],d["fallback"],
-                {ai.KEY[k]:w.text() for k,w in self.keys.items() if not self.only.isChecked() or k=="openrouter"},automation.vault,automation.SERVICE)
+                {ai.KEY[k]:w.text() for k,w in self.keys.items() if ai.allowed(k,self.restricted())},automation.vault,automation.SERVICE)
         except ValueError as exc:return self.result.setText(str(exc))
         except Exception:return self.result.setText("Chưa lưu được. Kiểm tra Windows Credential Manager.")
         self.refresh()

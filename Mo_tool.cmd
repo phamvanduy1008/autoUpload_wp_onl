@@ -3,6 +3,7 @@ setlocal
 cd /d "%~dp0" || exit /b 1
 set "CATALOGUE_WORKSPACE=%CD%"
 set "PYTHONDONTWRITEBYTECODE=1"
+if exist "auto_upload\ui\catalogue_app.py" goto source
 if not exist "dist\CatalogueStudio.next" goto launch
 move /Y "dist\CatalogueStudio.next" "dist\CatalogueStudio\CatalogueStudio.exe" >nul
 if errorlevel 1 (

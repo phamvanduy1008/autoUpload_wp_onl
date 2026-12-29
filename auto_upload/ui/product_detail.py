@@ -204,8 +204,8 @@ class ProductDetail(QDialog):
         activity=getattr(m,"ai_activity",{}).get(path)
         self.live.setVisible(self.monitoring)
         if self.monitoring:
-            text=activity[0] if activity else ("Lỗi" if self.row.get("error") else
-                "Có bản chờ sửa" if self.pending else self.row["state"])
+            from auto_upload.writing_state import writing_state
+            text=writing_state(self.row,activity)
             if self.row["sku"] in getattr(m.job,"skipped",()):text="Đã yêu cầu dừng"
             if activity:text+=" · "+(events[-1][1] if events else activity[1])
             self.live.setText("Chỉ xem khi AI chạy · "+text+" · Xem Nhật ký AI để theo dõi")
@@ -256,8 +256,9 @@ class ProductDetail(QDialog):
         pending=pending_preview(path,p)
         self.ai=a=pending or (article_for(path,p) if r["valid"] else None)
         self.pending=bool(pending)
+        from auto_upload.writing_state import writing_state
         summary=[f'SKU {r["sku"] or "—"}',f'{r["price"]:,} đ' if r["price"] else "Chưa có giá",
-                 "Bản chờ sửa" if pending else r["state"],STATUS.get(r["remote"],"Chưa đồng bộ")]
+                 writing_state(r,getattr(self.manager,"ai_activity",{}).get(path)),STATUS.get(r["remote"],"Chưa đồng bộ")]
         photo=r["photo"]
         image=f'<p align="center"><img src="{escape(photo.resolve().as_uri())}" width="200"></p>' if photo.is_file() else ""
         source=image+"<h2>"+escape(r["name"])+"</h2><p>"+escape(str(p.get("Mô tả sản phẩm") or "Chưa có mô tả")).replace("\n","<br>")+"</p>"
@@ -343,7 +344,8 @@ class ProductDetail(QDialog):
         self.approve.setVisible(bool(a))
         self.edit.setEnabled(r["valid"] and not pending)
         self.approve.setEnabled(r["valid"] and not (pending or r["ok"] or r["duplicate"] or a.get("editorial_blocks")))
-        self.rewrite.setText("Viết lại" if a or r["error"] else "Viết bài")
+        self.resume_repair=getattr(self.manager,"ai_activity",{}).get(path,("",))[0]=="Chờ sửa"
+        self.rewrite.setText("Tiếp tục sửa" if self.resume_repair else "Viết lại" if a or r["error"] else "Viết bài")
         self.rewrite.setEnabled(bool(r["sku"]) and not r["duplicate"])
         active=(self.monitoring and path in getattr(self.manager,"ai_activity",{})
                 and any(item["path"]==path for item in getattr(self.manager.job,"rows",self.rows)))
@@ -351,9 +353,13 @@ class ProductDetail(QDialog):
         stopped=active and r["sku"] in getattr(self.manager.job,"skipped",())
         self.skip.setEnabled(not stopped)
         self.skip.setText("Đã yêu cầu dừng" if stopped else "Dừng bài này")
-        self.stream_tab.setVisible(active)
+        from auto_upload.writing_live import partial
+        saved_text=partial(getattr(self.manager.store,"db",None),getattr(self.manager,"site",""),path,r.get("source"))
+        self.stream_tab.setText("Đang viết · tạm" if active else "Bản viết dở")
+        self.stream_tab.setVisible(active or bool(saved_text))
         self.streaming.clear()
         if active:self.on_text(r["sku"],getattr(self.manager,"live_drafts",{}).get(r["sku"],""))
+        elif saved_text:self.streaming.setPlainText("Bản tạm chưa kiểm chứng, chưa đưa vào bài chính.\n\n"+saved_text)
         elif self.stack.currentWidget()==self.streaming:self.stack.setCurrentIndex(0)
         self.save_notes.setEnabled(not self.monitoring)
         for field in self.fields:field.setReadOnly(self.monitoring)
@@ -453,4 +459,5 @@ class ProductDetail(QDialog):
         self.manager.table.setCurrentCell(self.manager.rows.index(self.row),3)
         self.accept()
         if action=="edit":self.manager.edit(self.row)
-        else:self.manager.action("Duyệt" if action=="approve" else "Viết lại",single=True)
+        elif action=="approve":self.manager.action("Duyệt",single=True)
+        else:self.manager.action("Viết AI" if self.resume_repair or not self.row["valid"] else "Viết lại",single=True)

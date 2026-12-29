@@ -51,10 +51,9 @@ def counts(info):
             f'{info["approved"]} đã duyệt  ·  {info["links"]} liên kết web')
 
 
-def transfer(manager, importing):
-    if not manager.free() or (not importing and not manager.project):
-        return
-    title = "Nhập dự án" if importing else "Xuất dự án"
+def restore_project(manager):
+    if not manager.free():return
+    title = "Khôi phục dự án từ bản sao lưu"
     dlg = QDialog(manager)
     dlg.setWindowTitle(title)
     dlg.setFixedWidth(510)
@@ -65,51 +64,33 @@ def transfer(manager, importing):
         b.setChecked(checked)
         box.addWidget(b)
         return b
-    if importing:
-        path,_=QFileDialog.getOpenFileName(manager,title,"","Catalogue Studio (*.zip)")
-        if not path:return
-        try:
-            info=inspect_zip(path)
-            suggested=info["name"]
-            if not isinstance(suggested,str):raise ValueError()
-        except Exception:
-            QMessageBox.warning(manager,title,"ZIP hỏng hoặc không phải bản xuất Catalogue Studio.")
-            return
-        box.addWidget(label(counts(info),"heading"))
-        box.addWidget(label("Tên dự án trên máy này"))
-        name=QLineEdit(suggested)
-        box.addWidget(name)
-        tip=label("")
-        box.addWidget(tip)
-        if info["wholesale"] or info["pdf"]:
-            box.addWidget(label("Gói có dữ liệu nội bộ. Kiểm tra trước khi chia sẻ tiếp."))
-        reviews=check(f'Nhập ghi chú Gemini và lịch sử biên tập ({info["reviews"]} sản phẩm) · chỉ chọn khi tin nguồn')
-        reviews.setVisible(bool(info["reviews"]))
-        approved=check(f'Giữ trạng thái duyệt ({info["approved"]} bài)',bool(info["approved"]))
-        approved.setEnabled(bool(info["approved"]))
-        box.addWidget(label("Chỉ giữ dấu duyệt nếu bạn tin tưởng người gửi. Dấu duyệt áp dụng cho kênh đang chọn."))
-        history=check("Nhập liên kết và trạng thái đăng từ website gốc")
-        history.setVisible(bool(info["links"]))
-        history.setEnabled(bool(manager.store.site and manager.store.site==info["site"]))
-        if info["links"]:
-            box.addWidget(label(f'Kênh gốc · {info["site"]}. Chỉ nhập vào đúng kênh và giữ liên kết đã có.'))
-    else:
-        box.addWidget(label(manager.project["name"],"heading"))
-        box.addWidget(label("Luôn gồm dữ liệu sản phẩm, giá bán lẻ và ảnh sản phẩm. Không kèm .env, khóa API hoặc cơ sở dữ liệu."))
-        articles=check("Bài viết AI và SEO",True)
-        reviews=check("Kèm ghi chú nội bộ, lỗi và phiên bản cũ nếu xuất bài viết")
-        approved=check("Trạng thái duyệt",True)
-        articles.toggled.connect(approved.setEnabled)
-        history=check("Lịch sử đăng · ID, trạng thái và lịch gần nhất theo SKU")
-        history.setEnabled(bool(manager.store.site))
-        is_pdf=manager.project["kind"]=="pdf"
-        wholesale=check("Dữ liệu nội bộ · giá sỉ, chiết khấu và ảnh toàn dòng")
-        wholesale.setVisible(is_pdf)
-        pdf=check("Kèm PDF gốc (có thể chứa giá sỉ)")
-        pdf.setVisible(is_pdf)
-        pdf.setEnabled(False)
-        wholesale.toggled.connect(pdf.setEnabled)
-        box.addWidget(label("Mặc định chỉ xuất dữ liệu cho khách. Kiểm tra thông tin trong mô tả và hình ảnh trước khi gửi."))
+    path,_=QFileDialog.getOpenFileName(manager,title,"","Catalogue Studio (*.zip)")
+    if not path:return
+    try:
+        info=inspect_zip(path)
+        suggested=info["name"]
+        if not isinstance(suggested,str):raise ValueError()
+    except Exception:
+        QMessageBox.warning(manager,title,"ZIP hỏng hoặc không phải bản xuất Catalogue Studio.")
+        return
+    box.addWidget(label(counts(info),"heading"))
+    box.addWidget(label("Tên dự án trên máy này"))
+    name=QLineEdit(suggested)
+    box.addWidget(name)
+    tip=label("")
+    box.addWidget(tip)
+    if info["wholesale"] or info["pdf"]:
+        box.addWidget(label("Gói có dữ liệu nội bộ. Kiểm tra trước khi chia sẻ tiếp."))
+    reviews=check(f'Khôi phục ghi chú AI và lịch sử biên tập ({info["reviews"]} sản phẩm) · chỉ chọn khi tin nguồn')
+    reviews.setVisible(bool(info["reviews"]))
+    approved=check(f'Giữ trạng thái duyệt ({info["approved"]} bài)',bool(info["approved"]))
+    approved.setEnabled(bool(info["approved"]))
+    box.addWidget(label("Chỉ giữ dấu duyệt nếu bạn tin tưởng người gửi. Dấu duyệt áp dụng cho kênh đang chọn."))
+    history=check("Nhập liên kết và trạng thái đăng từ website gốc")
+    history.setVisible(bool(info["links"]))
+    history.setEnabled(bool(manager.store.site and manager.store.site==info["site"]))
+    if info["links"]:
+        box.addWidget(label(f'Kênh gốc · {info["site"]}. Chỉ nhập vào đúng kênh và giữ liên kết đã có.'))
     buttons=QDialogButtonBox()
     buttons.addButton("Hủy",QDialogButtonBox.RejectRole)
     ok=buttons.addButton(title,QDialogButtonBox.AcceptRole)
@@ -117,43 +98,28 @@ def transfer(manager, importing):
     box.addWidget(buttons)
     buttons.accepted.connect(dlg.accept)
     buttons.rejected.connect(dlg.reject)
-    if importing:
-        def validate_name(text):
-            try:
-                tip.setText(str(manager.projects.destination(text)))
-                ok.setEnabled(True)
-            except (ValueError,OSError) as exc:
-                tip.setText(str(exc))
-                ok.setEnabled(False)
-        name.textChanged.connect(validate_name)
-        validate_name(name.text())
+    def validate_name(text):
+        try:
+            tip.setText(str(manager.projects.destination(text)))
+            ok.setEnabled(True)
+        except (ValueError,OSError) as exc:
+            tip.setText(str(exc))
+            ok.setEnabled(False)
+    name.textChanged.connect(validate_name)
+    validate_name(name.text())
     if not dlg.exec():return
     options=dict(reviews=reviews.isChecked(),approvals=approved.isChecked() and approved.isEnabled(),history=history.isChecked())
-    if importing:
-        options["checksum"]=info["checksum"]
-    else:
-        options.update(articles=articles.isChecked(),wholesale=wholesale.isChecked(),
-                       pdf=pdf.isEnabled() and pdf.isChecked())
-        if options["wholesale"] and QMessageBox.question(manager,title,
-                "Gói này sẽ chứa thông tin thương mại nội bộ. Tiếp tục xuất?",
-                QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
-        path,_=QFileDialog.getSaveFileName(manager,title,"Catalogue.zip","Catalogue Studio (*.zip)",
-                                          options=QFileDialog.DontConfirmOverwrite)
-        if not path:return
-        if not path.lower().endswith(".zip"):path+=".zip"
-        if Path(path).exists():
-            QMessageBox.warning(manager,title,"Tệp đã tồn tại. Vui lòng chọn tên ZIP mới.")
-            return
+    options["checksum"]=info["checksum"]
     wait=Busy(manager)
     wait.setWindowTitle(title)
     wait.setWindowFlag(Qt.WindowCloseButtonHint,False)
     wait.setMinimumWidth(390)
     layout=QVBoxLayout(wait)
-    layout.addWidget(label("Đang kiểm tra và nhập dữ liệu…" if importing else "Đang đóng gói và kiểm tra ZIP…"))
+    layout.addWidget(label("Đang kiểm tra và khôi phục dữ liệu…"))
     bar=QProgressBar()
     bar.setRange(0,0)
     layout.addWidget(bar)
-    job=TransferJob(manager,Path(path),options,name.text() if importing else None)
+    job=TransferJob(manager,Path(path),options,name.text())
     job.finished.connect(wait.accept)
     job.start()
     wait.exec()
@@ -162,13 +128,10 @@ def transfer(manager, importing):
     if job.error:
         QMessageBox.warning(manager,title,job.error)
         return
-    if importing:
-        project,stats=job.result
-        manager.projects.entries=job.entries
-        manager.activate(project)
-        location=Path(project["index"]).parent
-    else:
-        stats,location=job.result,path
+    project,stats=job.result
+    manager.projects.entries=job.entries
+    manager.activate(project)
+    location=Path(project["index"]).parent
     QMessageBox.information(manager,title,counts(stats)+"\n"+str(location))
 
 

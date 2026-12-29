@@ -13,6 +13,7 @@ try {
     $env:PYTHONPATH = Join-Path $root '.build-tools'
     $env:PYTHONDONTWRITEBYTECODE = '1'
     $options = @('--noconfirm','--onedir','--name','CatalogueStudio','--paths','.','--paths','.phase0_lib',
+        '--icon',"$root/auto_upload/ui/assets/studio.ico",
         '--workpath',"$work\obj",'--specpath',$work,'--distpath',"$work\dist",
         '--add-data',"$root/auto_upload/ui/assets:auto_upload/ui/assets",
         '--add-data',"$root/auto_upload/content/SEO_PROMPT.md:auto_upload/content")

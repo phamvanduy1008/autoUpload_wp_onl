@@ -21,6 +21,24 @@ def prose(raw):
     return "\n\n".join(lines)
 
 
+def partial(db,site,path,source,text=None):
+    if not isinstance(db,sqlite3.Connection) or not source:return ""
+    try:
+        if text is None:
+            row=db.execute("SELECT body FROM ai_partial WHERE site=? AND path=? AND source=?",
+                           (site,str(path),source)).fetchone()
+            return row[0] if row else ""
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS ai_partial(
+                site TEXT,path TEXT,source TEXT,body TEXT,PRIMARY KEY(site,path))""")
+            if text:
+                db.execute("INSERT OR REPLACE INTO ai_partial VALUES(?,?,?,?)",
+                           (site,str(path),source,text[:120000]))
+            else:
+                db.execute("DELETE FROM ai_partial WHERE site=? AND path=?",(site,str(path)))
+    except sqlite3.Error:return ""
+
+
 def record(db,site,path,stage,detail):
     try:
         with db:

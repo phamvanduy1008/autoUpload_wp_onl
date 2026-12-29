@@ -58,9 +58,15 @@ def transient(exc):
     return code in (500,502,503,504) or isinstance(exc,(httpx.TransportError,TimeoutError,InvalidModelOutput))
 
 
+class QuotaExhausted(Exception):
+    code=429
+
+
 class ModelPool:
     def __init__(self):
         self.until={}
+        self.quota_until={}
+        self.on_quota=None
         self.lock=Lock()
 
     def wait_seconds(self,primary,fallback):
@@ -74,11 +80,20 @@ class ModelPool:
             raise ValueError("Thiếu model Gemini")
         if len(order)==1:
             return call(order[0]),order[0]
+        while True:
+            try:
+                return self._attempt(order,call,notify)
+            except QuotaExhausted:
+                delay=self.wait_seconds(primary,fallback)
+                if delay>0:self.on_quota(delay)
+
+    def _attempt(self,order,call,notify):
         last=None
         for model in order:
             with self.lock:
                 if self.until.get(model,0)>time.monotonic():
                     continue
+                self.quota_until.pop(model,None)
             if model!=order[0]:
                 if notify:notify("Dự phòng",model)
                 else:print("AI fallback",model,flush=True)
@@ -96,7 +111,12 @@ class ModelPool:
                 if isinstance(exc,InvalidModelOutput):seconds=30
                 with self.lock:
                     self.until[model]=time.monotonic()+seconds
-                if notify:notify("Tạm nghỉ",f"{model} · {code or 'timeout'} · {seconds}s")
+                    if code==429:self.quota_until[model]=self.until[model]
+                    else:self.quota_until.pop(model,None)
+                reason=str(exc) if isinstance(exc,InvalidModelOutput) else code or "timeout"
+                if notify:notify("Tạm nghỉ",f"{model} · {reason} · {seconds}s")
+        if self.on_quota and all(m in self.quota_until for m in order):
+            raise QuotaExhausted()
         if last is not None:
             raise last
         raise ValueError("Các model AI đang tạm nghỉ. Thử lại sau.")

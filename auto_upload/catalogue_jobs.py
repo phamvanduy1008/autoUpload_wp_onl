@@ -81,21 +81,24 @@ class Registry:
         """)
 
     def remember(self,obj):
-        due=from_server(obj["date_gmt"]).isoformat() if obj["status"]=="future" else ""
         with self.db:
-            if obj.get("name"):
-                self.db.execute("INSERT OR REPLACE INTO titles VALUES(?,?,?)",(self.site,obj["sku"],obj["name"]))
-            self.db.execute("INSERT OR REPLACE INTO remote VALUES(?,?,?,?,?)",
-                            (self.site,obj["sku"],int(obj["id"]),obj["status"],due))
+            self.remember_in_transaction(obj)
 
-            self.db.execute("""
-                INSERT INTO product_links(site,sku,pid,status,url,changed) VALUES(?,?,?,?,?,?)
-                ON CONFLICT(site,sku) DO UPDATE SET
-                    url=excluded.url, pid=excluded.pid, status=excluded.status,
-                    changed=CASE WHEN pid=excluded.pid AND status=excluded.status
-                                 THEN changed ELSE excluded.changed END
-                """,(self.site,obj["sku"],int(obj["id"]),obj["status"],
-                     obj.get("permalink") or obj.get("link") or "",now().isoformat()))
+    def remember_in_transaction(self,obj):
+        due=from_server(obj["date_gmt"]).isoformat() if obj["status"]=="future" else ""
+        if obj.get("name"):
+            self.db.execute("INSERT OR REPLACE INTO titles VALUES(?,?,?)",(self.site,obj["sku"],obj["name"]))
+        self.db.execute("INSERT OR REPLACE INTO remote VALUES(?,?,?,?,?)",
+                        (self.site,obj["sku"],int(obj["id"]),obj["status"],due))
+
+        self.db.execute("""
+            INSERT INTO product_links(site,sku,pid,status,url,changed) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(site,sku) DO UPDATE SET
+                url=excluded.url, pid=excluded.pid, status=excluded.status,
+                changed=CASE WHEN pid=excluded.pid AND status=excluded.status
+                             THEN changed ELSE excluded.changed END
+            """,(self.site,obj["sku"],int(obj["id"]),obj["status"],
+                 obj.get("permalink") or obj.get("link") or "",now().isoformat()))
 
     def product_links(self):
         return self.db.execute("""
@@ -111,13 +114,21 @@ class Registry:
         return {sku:(pid,status,due) for sku,pid,status,due in self.db.execute(
             "SELECT sku,pid,status,due FROM remote WHERE site=?",(self.site,))}
 
-    def approve(self,path,article):
-        if article.get("editorial_blocks"):
-            raise ValueError("Chưa thể duyệt · "+", ".join(article["editorial_blocks"]))
+    @staticmethod
+    def check_approval(path,article):
+        issues=list(article.get("editorial_blocks") or [])
         if article.get("editorial_standard"):
-            issues=editorial_issues(read(path),article,path=path)
-            if issues:raise ValueError("Chưa thể duyệt · "+", ".join(issues))
+            issues.extend(editorial_issues(read(path),article,path=path))
+        if issues:
+            from auto_upload.writing_state import display_blocks
+            labels=display_blocks(issues)
+            extra=f" và {len(labels)-4} mục khác" if len(labels)>4 else ""
+            raise ValueError("Chưa thể duyệt · "+", ".join(labels[:4])+extra+
+                             ". Mở Chi tiết sản phẩm để đối chiếu và sửa bài.")
         require_length(article["content"])
+
+    def approve(self,path,article):
+        Registry.check_approval(path,article)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO approvals VALUES(?,?,?)",
                             (self.site,str(path),digest(article["content"])))
@@ -230,8 +241,9 @@ def generate(path,product,model,client,rate,force,notify=None,fallback=None,dist
             "previous":{key:previous[key] for key in
                         ("title","focus_keyword","seo_title","meta_description","short_description","content_html")},
         }
-    from auto_upload.content.template_prompt import ensure,instructions
-    template=ensure(product,client,rate,model,fallback,notify)
+    from auto_upload.content.template_prompt import load,instructions
+    template=load(product) if product.get("Dữ liệu cột") else None
+    settings["studio_v11"]=True
     if template:
         settings["default"]=settings.get("default","")+instructions(template)
     if library:
@@ -251,18 +263,27 @@ def generate(path,product,model,client,rate,force,notify=None,fallback=None,dist
         from auto_upload.content.groq_writer import VERSION
         key=digest([key,VERSION])
     key=writer_key(key if repairs==2 else digest([key,settings["repairs"]]))
+    key=digest([key,"studio-v11"])
     cache=HOME/"cache"
     if reuse(path,product,cache,key,force):
         return "Đã dùng bài có sẵn"
     from auto_upload.content.batch_rate import BatchRate
     if isinstance(rate,BatchRate):
-        settings["defer_edits"]=bool(task_id and repairs)
-        settings["repairs"]=0 if task_id else repairs
-    result=optimized(client,rate,model,key,parts,FAST_VERSION,enriched,"fast",settings,fallback,notify=notify)
+        settings["first_pass"]=bool(task_id)
+        settings["repairs"]=max(0,min(2,repairs))
+    try:
+        result=optimized(client,rate,model,key,parts,FAST_VERSION,enriched,"fast",settings,fallback,notify=notify)
+    except Exception:
+        raw=settings.get("recovery_text")
+        if raw:
+            dest=HOME/"recovery_v11"/digest(str(path.resolve()))/(digest(raw)+".json")
+            write_record(dest,dict(source=digest(product),sku=product.get("Mã sản phẩm"),raw=raw))
+            if notify:notify("Khôi phục",f"Đã lưu phản hồi chưa hợp lệ · {dest}")
+        raise
     if isinstance(rate,BatchRate):
         result["writing_task"]=task_id
         result["write_seconds"]=round(rate.spent(),3)
-        if not repairs:result.pop("repair_body",None)
+        if task_id or not repairs:result.pop("repair_body",None)
     if template:
         result["template"]={k:template[k] for k in ("prompt","version","model")}
     if feedback:
@@ -270,11 +291,13 @@ def generate(path,product,model,client,rate,force,notify=None,fallback=None,dist
     from auto_upload.automation import keep_preview
     problems=editorial_issues(product,result,path=path)
     if isinstance(rate,BatchRate):rate.checkpoint()
-    if problems:
+    if problems or (result.get("source_status")=="INSUFFICIENT_SOURCE" and sidecar(path).exists()):
         keep_preview(path,product,result,HOME/"pending_editor"/(digest(str(path.resolve()))+".json"))
         report=result["seo_preflight"]
         score=sum(v is True for v in report["checks"].values())
-        label="Đã viết · chờ sửa" if task_id and result.get("repair_body") else "Cần kiểm tra"
+        from auto_upload.writing_state import display_blocks
+        problems=display_blocks(problems) or ["Nguồn ít dữ kiện, cần xác nhận"]
+        label="Cần kiểm tra · đã lưu bản nháp"
         return f'{label} · {report["main_words"]} từ · SEO {score}/19 · '+", ".join(problems[:3])
     require_length(result["content"])
     if notify:notify("Đang lưu","Lưu nội dung và bản xem trước")
@@ -319,9 +342,21 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
         return (-sum(len(v) for v in data.get("fact_check",{}).values()),
                 not data["content"]["requires_review"],sum(x is True for x in check["checks"].values()),
                 -len(data["attempts"][-1]["issues"]),-abs(check["main_words"]-1100))
-    keep=bool(candidate and not editorial_issues(product,candidate,path=path) and
+    remaining=editorial_issues(product,candidate,path=path) if candidate else []
+    keep=bool(candidate and not candidate.get("claim_audit",{}).get("reference") and not remaining and
               (original.get("editorial_blocks") or rank(candidate)>rank(original)))
+    # A style warning should not hide a verified, improved draft from this same task.
+    preview_only=bool(not keep and original.get("editorial_blocks") and candidate
+                      and remaining==["Có câu trên 20 từ"] and not candidate.get("fact_check")
+                      and candidate.get("repair_body") and rank(candidate)>rank(original))
     result=dict(original)
+    if candidate and candidate.get("claim_audit") and (keep or preview_only or candidate["content"]==original["content"]):
+        result["claim_audit"]=candidate["claim_audit"]
+    if preview_only:
+        result.update(content=dict(candidate["content"],requires_review=True),
+                      fact_check=candidate["fact_check"],repair_body=candidate["repair_body"],
+                      editorial_blocks=remaining,seo_preflight=audit(product,candidate["content"]))
+        result.pop("rewrite_error",None)
     if keep:
         for k in ("content","fact_check"):result[k]=candidate[k]
         if candidate.get("editorial_standard"):result["editorial_standard"]=candidate["editorial_standard"]
@@ -335,9 +370,20 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
     result["usage"]={k:sum(x.get("usage",{}).get(k) or 0 for x in result["calls"])
                      for k in ("input","output","thinking","total")}
     result["repair_seconds"]=round(rate.spent()-row["spent"],3)
-    result["repair_status"]=reason or ("improved" if keep else "kept")
+    result["repair_status"]=reason or ("preview" if preview_only else "improved" if keep else "kept")
     if hasattr(rate,"checkpoint"):rate.checkpoint()
     if not current():return "Bỏ qua sửa · bài đã duyệt hoặc đã thay đổi"
+    if candidate and not keep and not preview_only and candidate["content"]!=original["content"]:
+        from auto_upload.product_review import archive
+        alternate=dict(candidate,source=digest(product),editorial_blocks=remaining,
+                       seo_preflight=audit(product,candidate["content"]),
+                       content=dict(candidate["content"],requires_review=True))
+        try:
+            archive(path,alternate)
+        except OSError:
+            if notify:notify("Phiên bản","Không lưu được bản sửa phụ. Kiểm tra dung lượng ổ đĩa.")
+        else:
+            if notify:notify("Phiên bản",f'Đã giữ bản sửa {alternate["seo_preflight"]["main_words"]} từ để so sánh.')
     if result.get("editorial_blocks"):
         if row.get("separate"):
             from auto_upload.product_review import archive,record
@@ -345,7 +391,8 @@ def repair_saved(row,store,client,rate,model,fallback,notify):
             write_record(file,result)
             record(path,product,result,stage="Sửa chưa đạt")
         else:save(path,product,result)
-        return "Cần kiểm tra · đã giữ bản xem trước · "+(reason or ", ".join(result["editorial_blocks"][:3]))
+        from auto_upload.writing_state import display_blocks
+        return "Cần kiểm tra · đã giữ bản xem trước · "+(reason or ", ".join(display_blocks(result["editorial_blocks"])[:3]))
     save(path,product,result)
     if reason and not keep:return "Cần kiểm tra · giữ bản đã lưu · "+reason
     if len(result["key"])==64 and all(c in "0123456789abcdef" for c in result["key"]):
@@ -392,6 +439,22 @@ def verify_product(row,price=None,signature=None):
     except InvalidOperation:
         raise ValueError("Thiếu giá hợp lệ trên web") from None
     require_length({"content_html":row.get("description")})
+
+
+def verify_draft(saved,actual,content,price):
+    from html import unescape
+    if (actual.get("id")!=saved.get("id") or actual.get("sku")!=saved.get("sku")
+            or actual.get("status")!="draft"):
+        raise ValueError("Bản nháp trên web không khớp mã hoặc trạng thái.")
+    if unescape(str(actual.get("name",""))).strip()!=content["title"].strip():
+        raise ValueError("Tên trên web khác bản đã duyệt.")
+    expected_images=[v["id"] for v in saved.get("images",[])]
+    if expected_images!=[v["id"] for v in actual.get("images",[])]:
+        raise ValueError("Ảnh trên web vừa thay đổi.")
+    for field in ("description","short_description"):
+        if saved.get(field) and saved[field]!=actual.get(field):
+            raise ValueError("Mô tả trên web vừa thay đổi. Kiểm tra lại bản nháp.")
+    verify_product(actual,price)
 
 
 class Shop:
@@ -450,11 +513,18 @@ class Shop:
             raise ValueError("Bài hoặc giá vừa thay đổi. Hãy kiểm tra lại.")
         from auto_upload.content.enrichment import verified_links
         links=verified_links(product,self.store,p)
-        saved=p.publish(path,product,article["content"],status="draft",preview=False,update=replace,
-                        category_id=self.store.category_for(product),create_only=not replace,links=links)
+        try:
+            saved=p.publish(path,product,article["content"],status="draft",preview=False,update=replace,
+                            category_id=self.store.category_for(product),create_only=not replace,links=links)
+        except httpx.TransportError as exc:
+            # A write may have committed. Read once and require review, never replay it.
+            found=self.sync(sku)
+            raise ValueError(f"Mất phản hồi · tìm thấy #{found['id']} trên web. Kiểm tra trước khi tiếp tục.") from exc
         if saved.get("sku")!=sku or saved.get("status")!="draft":
             raise ValueError("Cần đối chiếu trạng thái trên web")
         self.store.remember(saved)
+        actual=self.sync(sku)
+        verify_draft(saved,actual,article["content"],product["Giá quy đổi (VND)"]["Giá bán lẻ đề xuất"])
         if saved.get("yoast_check",{}).get("unverified"):
             return f'Nháp #{saved["id"]} · Cần kiểm tra Yoast'
         return f'Đã lưu nháp #{saved["id"]}'
@@ -524,7 +594,8 @@ class Shop:
 def friendly(exc):
     from auto_upload.content.batch_rate import BudgetExpired
     from auto_upload.ai_routes import AIError
-    if isinstance(exc,AIError):return str(exc)
+    from auto_upload.content.model_pool import InvalidModelOutput
+    if isinstance(exc,(AIError,InvalidModelOutput)):return str(exc)
     if isinstance(exc,BudgetExpired):return str(exc)
     if getattr(exc,"code",None)==503:
         if "high demand" in str(getattr(exc,"message","")).lower():

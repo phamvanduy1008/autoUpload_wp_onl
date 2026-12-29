@@ -90,6 +90,12 @@ def observe(route,key,response,code,error=None):
     else:
         reason="Dịch vụ giới hạn lượt gọi. Chưa rõ do model hay tài khoản."
     wait=seconds(headers,now)
+    if groq and not wait:
+        hint=re.search(r"try again in\s+([\d.]+(?:ms|[smhd])(?:[\d.]+(?:ms|[smhd]))*)",message)
+        wait=duration(hint[1]) if hint else 0
+        if not wait:
+            wait=max([0]+[info.get("reset_"+k,0)-int(now) for k in ("requests","tokens")
+                          if info.get("remaining_"+k)==0])
     if 0<wait<=604800:reason+=" Thử lại sau "+clock(now+wait)+" (giờ VN)."
     else:
         wait=0
